@@ -34,6 +34,11 @@
  */
 
 /*
+ * Modified by ReSource Pro, 2026-12: added passive per-period counters (getQueueStats) for the memory statistics log.
+ * Task delivery and acknowledgement behavior is unchanged.
+ */
+
+/*
  * In-process task queue for the public/community standalone runtime.
  *
  * Implements the same surface as TaskQueueRabbitMQ (init/initPromise/addTask/
@@ -83,6 +88,34 @@ class InprocBackend {
     this.inFlight = new Set();
     this.closed = false;
     this.dispatching = false;
+    // passive counters for the current statistics period; never read by the delivery logic
+    this.stats = {added: 0, started: 0, completed: 0, maxWaitMs: 0, maxExecMs: 0};
+  }
+
+  /**
+   * Snapshot of queue length and per-period counters; optionally starts a new period.
+   * maxWaitMs covers tasks started in the period and tasks still waiting now.
+   * @param {boolean} [reset] clear the per-period counters after taking the snapshot
+   */
+  getStats(reset) {
+    const now = Date.now();
+    let maxWaitMs = this.stats.maxWaitMs;
+    for (const item of this.tasks) {
+      maxWaitMs = Math.max(maxWaitMs, now - item.enqueuedAt);
+    }
+    const snapshot = {
+      queued: this.tasks.length,
+      inFlight: this.inFlight.size,
+      added: this.stats.added,
+      started: this.stats.started,
+      completed: this.stats.completed,
+      maxWaitMs,
+      maxExecMs: this.stats.maxExecMs
+    };
+    if (reset) {
+      this.stats = {added: 0, started: 0, completed: 0, maxWaitMs: 0, maxExecMs: 0};
+    }
+    return snapshot;
   }
 
   /**
@@ -99,8 +132,10 @@ class InprocBackend {
       content: String(content),
       priority: Number(priority) || 0,
       headers: headers || {},
-      expirationTimer: null
+      expirationTimer: null,
+      enqueuedAt: Date.now()
     };
+    this.stats.added++;
     let inserted = false;
     for (let i = 0; i < this.tasks.length; i++) {
       if (this.tasks[i].priority < item.priority) {
@@ -215,10 +250,15 @@ class InprocBackend {
       }
 
       this.inFlight.add(receiver);
+      const startedAt = Date.now();
+      this.stats.started++;
+      this.stats.maxWaitMs = Math.max(this.stats.maxWaitMs, startedAt - item.enqueuedAt);
       let acked = false;
       const ack = () => {
         if (acked) return;
         acked = true;
+        this.stats.completed++;
+        this.stats.maxExecMs = Math.max(this.stats.maxExecMs, Date.now() - startedAt);
         this.inFlight.delete(receiver);
         this.scheduleDispatch();
       };
@@ -263,6 +303,14 @@ let backendSingleton = null;
 function getBackend() {
   if (!backendSingleton) backendSingleton = new InprocBackend();
   return backendSingleton;
+}
+
+/**
+ * Queue length and per-period counters of the shared in-process queue.
+ * @param {boolean} [reset] start a new statistics period after the snapshot
+ */
+function getQueueStats(reset) {
+  return getBackend().getStats(reset);
 }
 
 /**
@@ -374,3 +422,4 @@ class InprocTaskQueue extends events.EventEmitter {
 
 module.exports = InprocTaskQueue;
 module.exports._resetBackendForTests = _resetBackendForTests;
+module.exports.getQueueStats = getQueueStats;

@@ -32,6 +32,10 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-only
  */
+
+/*
+ * Modified by ReSource Pro, 2026-12: starts the rsp memory stats timer (rspMemoryStats.js) once the server has been installed.
+ */
 'use strict';
 
 const moduleReloader = require('./../../Common/sources/moduleReloader');
@@ -55,6 +59,7 @@ const convertFromFile = require('./convertFromFile');
 const fileUploaderService = require('./fileuploaderservice');
 const wopiClient = require('./wopiClient');
 const embeddedConverter = require('./embeddedConverter');
+const rspMemoryStats = require('./rspMemoryStats');
 const constants = require('./../../Common/sources/constants');
 const utils = require('./../../Common/sources/utils');
 const commonDefines = require('./../../Common/sources/commondefines');
@@ -198,6 +203,13 @@ docsCoServer.install(server, app, () => {
   embeddedConverter.start().catch(err => {
     operationContext.global.logger.error('embeddedConverter.start error: %s', err && err.stack);
   });
+
+  // Periodic memory statistics log; a no-op outside the in-memory runtime, and it never throws into the server.
+  try {
+    rspMemoryStats.start({getConnections: docsCoServer.getConnections});
+  } catch (err) {
+    operationContext.global.logger.warn('rspMemoryStats.start error: %s', err && err.stack);
+  }
 
   server.listen(config.get('services.CoAuthoring.server.port'), config.get('services.CoAuthoring.server.host'), () => {
     const address = server.address();

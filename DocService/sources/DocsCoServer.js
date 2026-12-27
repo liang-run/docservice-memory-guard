@@ -32,6 +32,11 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-only
  */
+
+/*
+ * Modified by ReSource Pro, 2026-12: the community memory guard reads its parameters from rspExtensions.memoryGuard (see rspExtensions.js),
+ * appends the parameters in use to its rejection log, and counts rejections for the rsp memory stats log.
+ */
 /*
  -------------------------------------------------- --view-mode----------------------------------------------------- ------------
  * 1) For the view mode, we update the page (without a quick transition) so that the user is not considered editable and does not
@@ -104,6 +109,7 @@ const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
 const runtimeProfile = require('./../../Common/sources/runtime/profile');
 const memoryGuard = require('./../../Common/sources/runtime/memoryGuard');
+const rspExtensions = require('./rspExtensions');
 const {notificationTypes, ...notificationService} = require('../../Common/sources/notificationService');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const jwtService = require('./jwtService');
@@ -735,19 +741,38 @@ function modifyConnectionEditorToView(ctx, conn) {
   }
   delete conn.coEditingMode;
 }
-function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer) {
+/**
+ * Guard parameters for the admission check; resolved before the (synchronous) check so no await sits between counting and admitting.
+ * @param {operationContext.Context} ctx
+ * @returns {Promise<object|null>} null outside the memory runtime
+ */
+async function resolveMemoryGuardSettings(ctx) {
+  if (!runtimeProfile.isMemoryRuntime()) {
+    return null;
+  }
+  try {
+    return await rspExtensions.resolveGuardSettings(ctx);
+  } catch (err) {
+    // never block a connection because of the optional extension; fall back to the official parameters
+    ctx.logger.error('rsp memory guard settings error: %s', err.stack);
+    return null;
+  }
+}
+function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer, guardSettings) {
   if (!runtimeProfile.isMemoryRuntime() || !conn.user || conn.user.view || isLiveViewer) {
     return;
   }
 
   const tenEditorForGuard = getEditorConfig(ctx);
+  const guardMaxChangesSize = guardSettings ? guardSettings.maxChangesSizeBytes : tenEditorForGuard.maxChangesSize;
   const heapStats = memoryGuard.getHeapStatsSafe();
   const isNewEditableDoc = !memoryGuard.hasOpenEditableDoc(connections, conn.docId, conn);
   const openEditableDocs = memoryGuard.countOpenEditableDocs(connections, conn);
 
   const verdict = memoryGuard.checkAdmission({
     heapStats,
-    maxChangesSizeBytes: tenEditorForGuard.maxChangesSize,
+    maxChangesSizeBytes: guardMaxChangesSize,
+    policy: guardSettings ? guardSettings.policy : undefined,
     isMemoryRuntime: true,
     isView: false,
     isLiveViewer: false,
@@ -759,15 +784,19 @@ function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer) {
     return;
   }
 
+  rspExtensions.recordRejection(verdict.reason);
+  // the text is unchanged unless rspExtensions.memoryGuard is configured: the log pull script parses it
+  const policySuffix = guardSettings && guardSettings.configured ? rspExtensions.formatPolicySuffix(guardSettings.policy) : '';
   ctx.logger.warn(
-    'auth: forced view mode by community memory guard; reason = %s; docs = %d/%d; docBudgetMB = %s = max(maxChangesSize=%dMB/4, 20MB); heapMB = %d/%d',
+    'auth: forced view mode by community memory guard; reason = %s; docs = %d/%d; docBudgetMB = %s = max(maxChangesSize=%dMB/4, 20MB); heapMB = %d/%d%s',
     verdict.reason,
     openEditableDocs,
     verdict.effectiveDocLimit,
     (verdict.documentBudgetBytes / 1048576).toFixed(2),
-    Math.round((tenEditorForGuard.maxChangesSize || 0) / 1048576),
+    Math.round((guardMaxChangesSize || 0) / 1048576),
     Math.round((heapStats.used_heap_size || 0) / 1048576),
-    Math.round((heapStats.heap_size_limit || 0) / 1048576)
+    Math.round((heapStats.heap_size_limit || 0) / 1048576),
+    policySuffix
   );
 
   conn.licenseType = constants.LICENSE_RESULT.NotEnoughResources;
@@ -3144,7 +3173,10 @@ exports.install = function (server, app, callbackFunction) {
       const c_LR = constants.LICENSE_RESULT;
       conn.licenseType = c_LR.Success;
       const isLiveViewer = utils.isLiveViewer(conn);
-      applyCommunityMemoryAdmission(ctx, conn, isLiveViewer);
+      // only an editor admission needs the settings, so viewers keep the official timing
+      const needsGuardSettings = runtimeProfile.isMemoryRuntime() && conn.user && !conn.user.view && !isLiveViewer;
+      const memoryGuardSettings = needsGuardSettings ? yield resolveMemoryGuardSettings(ctx) : null;
+      applyCommunityMemoryAdmission(ctx, conn, isLiveViewer, memoryGuardSettings);
 
       if (!conn.user.view || isLiveViewer) {
         let licenseType = yield* _checkLicenseAuth(ctx, licenseInfo, conn.user.idOriginal, isLiveViewer);
@@ -4993,6 +5025,9 @@ function getConnections() {
 }
 
 exports.getConnections = getConnections;
+// exposed for unit tests of the community memory guard
+exports.applyCommunityMemoryAdmission = applyCommunityMemoryAdmission;
+exports.resolveMemoryGuardSettings = resolveMemoryGuardSettings;
 
 /**
  * Get shutdown status

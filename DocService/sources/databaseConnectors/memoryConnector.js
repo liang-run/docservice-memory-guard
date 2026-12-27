@@ -34,6 +34,10 @@
  */
 
 /*
+ * Modified by ReSource Pro, 2026-12: added getChangeStoreStats, a read-only per-document statistic over the change store.
+ */
+
+/*
  * In-memory persistence connector for the public/community standalone runtime.
  *
  * Exports the combined API surface of both baseConnector.js (change store +
@@ -159,6 +163,28 @@ function getChangesPromise(ctx, docId, optStartIndex, optEndIndex, opt_time) {
   }
   result.sort((a, b) => a.change_id - b.change_id);
   return Promise.resolve(result);
+}
+
+/**
+ * Read-only statistics over the change store. Does not copy or modify any change record.
+ * @returns {Array<{tenant: string, docId: string, count: number, chars: number}>} one entry per document that has changes;
+ *   chars is the sum of the change_data string lengths
+ */
+function getChangeStoreStats() {
+  const result = [];
+  for (const [key, list] of changeStore) {
+    if (!list || list.length === 0) {
+      continue;
+    }
+    let chars = 0;
+    for (const r of list) {
+      const data = r.change_data;
+      chars += data && typeof data.length === 'number' ? data.length : 0;
+    }
+    const sep = key.indexOf('\t');
+    result.push({tenant: key.slice(0, sep), docId: key.slice(sep + 1), count: list.length, chars});
+  }
+  return result;
 }
 
 function isLockCriticalSection(id) {
@@ -521,6 +547,7 @@ module.exports = {
   getChangesIndexPromise,
   getChangesPromise,
   isLockCriticalSection,
+  getChangeStoreStats,
   // Task result store (baseConnector-style helpers)
   getDocumentsWithChanges,
   upsert,
