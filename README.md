@@ -13,12 +13,12 @@ software, and it is not approved, endorsed or supported by Ascensio System SIA.
 - Based on: tag `v10.0.0.169`, upstream commit
   `f9a8df6e7c9aa388c0d525965923c803f4cbc071`, which is the source of the
   official image `onlyoffice/documentserver:10.0.0.1`.
-- Modified by: ReSource Pro, December 2026.
+- Modified by: Damon, December 2026.
 - Every modified source file under `Common/`, `DocService/` and `tests/` keeps
   its original copyright header and carries a
-  `Modified by ReSource Pro, 2026-12` notice. Every added source file there
-  carries an `Added by ReSource Pro, 2026-12` notice. The files in
-  `rsp-image/` were written by ReSource Pro and are covered by the License
+  `Modified by Damon, 2026-12` notice. Every added source file there
+  carries an `Added by Damon, 2026-12` notice. The files in
+  `rsp-image/` were written by Damon and are covered by the License
   section below.
 
 ## Repository history
