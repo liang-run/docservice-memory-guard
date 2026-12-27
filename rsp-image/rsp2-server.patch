@@ -1,0 +1,2033 @@
+diff --git a/Common/sources/runtime/memoryGuard.js b/Common/sources/runtime/memoryGuard.js
+index 0012382..5f46c47 100644
+--- a/Common/sources/runtime/memoryGuard.js
++++ b/Common/sources/runtime/memoryGuard.js
+@@ -33,6 +33,11 @@
+  * SPDX-License-Identifier: AGPL-3.0-only
+  */
+ 
++/*
++ * Modified by ReSource Pro, 2026-12: added resolvePolicy and an optional policy parameter so the guard constants can be overridden by the caller.
++ * Without a policy the behavior is identical to the original.
++ */
++
+ /*
+  * CE memory guard — Iteration 1 (admission only).
+  *
+@@ -66,27 +71,85 @@ const BASE_RESERVE_BYTES = 256 * 1024 * 1024;
+ const HEAP_CAPACITY_RATIO = 1.0;
+ const HEAP_PRESSURE_RATIO = 0.9;
+ 
++const MB = 1024 * 1024;
++const GB = 1024 * MB;
++
++// Official policy used when the caller passes no policy.
++const DEFAULT_POLICY = Object.freeze({
++  budgetDivisor: DIVISOR,
++  minDocumentBudgetBytes: MIN_DOCUMENT_BUDGET_BYTES,
++  baseReserveBytes: BASE_RESERVE_BYTES,
++  heapCapacityRatio: HEAP_CAPACITY_RATIO,
++  heapPressureRatio: HEAP_PRESSURE_RATIO
++});
++
++// Valid range per policy field. lowExclusive marks a range that starts above the bound.
++const POLICY_RANGES = Object.freeze({
++  budgetDivisor: {min: 1, max: Infinity, lowExclusive: false},
++  minDocumentBudgetBytes: {min: 1 * MB, max: 1 * GB, lowExclusive: false},
++  baseReserveBytes: {min: 0, max: 4 * GB, lowExclusive: false},
++  heapCapacityRatio: {min: 0, max: 1, lowExclusive: true},
++  heapPressureRatio: {min: 0, max: 1, lowExclusive: true}
++});
++
++function _isInRange(value, range) {
++  if (typeof value !== 'number' || !Number.isFinite(value)) {
++    return false;
++  }
++  const aboveMin = range.lowExclusive ? value > range.min : value >= range.min;
++  return aboveMin && value <= range.max;
++}
++
++/**
++ * Validate guard parameters that the caller already parsed into numbers.
++ * Pure function. A missing (undefined/null) field takes the official value silently;
++ * a present but out-of-range or non-numeric field takes the official value and is listed in `invalid`.
++ *
++ *   raw: { budgetDivisor, minDocumentBudgetBytes, baseReserveBytes, heapCapacityRatio, heapPressureRatio }
++ *
++ * Returns { policy, invalid } where policy is always complete and invalid is [{name, value}].
++ */
++function resolvePolicy(raw) {
++  const source = raw && typeof raw === 'object' ? raw : {};
++  const policy = {};
++  const invalid = [];
++  for (const name of Object.keys(DEFAULT_POLICY)) {
++    const value = source[name];
++    if (value === undefined || value === null) {
++      policy[name] = DEFAULT_POLICY[name];
++    } else if (_isInRange(value, POLICY_RANGES[name])) {
++      policy[name] = value;
++    } else {
++      policy[name] = DEFAULT_POLICY[name];
++      invalid.push({name, value});
++    }
++  }
++  return {policy, invalid};
++}
++
+ /**
+  * documentBudget = max(maxChangesSize / DIVISOR, MIN_DOCUMENT_BUDGET_BYTES).
+  * maxChangesSize=0/null/undefined/NaN/negative/string-garbage → MIN.
+  */
+-function computeDocumentBudget(maxChangesSizeBytes) {
++function computeDocumentBudget(maxChangesSizeBytes, policy) {
++  const p = policy || DEFAULT_POLICY;
+   let derived = 0;
+   if (typeof maxChangesSizeBytes === 'number' && Number.isFinite(maxChangesSizeBytes) && maxChangesSizeBytes > 0) {
+-    derived = maxChangesSizeBytes / DIVISOR;
++    derived = maxChangesSizeBytes / p.budgetDivisor;
+   }
+-  return Math.max(Math.floor(derived), MIN_DOCUMENT_BUDGET_BYTES);
++  return Math.max(Math.floor(derived), p.minDocumentBudgetBytes);
+ }
+ 
+ /**
+  * effectiveDocLimit =
+  *   floor((heapLimit * HEAP_CAPACITY_RATIO - BASE_RESERVE_BYTES) / documentBudget)
+  */
+-function computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes) {
++function computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes, policy) {
++  const p = policy || DEFAULT_POLICY;
+   if (!(heapLimitBytes > 0) || !(documentBudgetBytes > 0)) {
+     return 0;
+   }
+-  const plannedHeapForDocs = heapLimitBytes * HEAP_CAPACITY_RATIO - BASE_RESERVE_BYTES;
++  const plannedHeapForDocs = heapLimitBytes * p.heapCapacityRatio - p.baseReserveBytes;
+   return Math.max(0, Math.floor(plannedHeapForDocs / documentBudgetBytes));
+ }
+ 
+@@ -100,6 +163,7 @@ function computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes) {
+  *   isLiveViewer        — true for live viewer sessions
+  *   openEditableDocs    — current count of unique editable docIds
+  *   isNewEditableDoc    — true when this session opens a docId with no other editor yet
++ *   policy              : optional resolved policy from resolvePolicy(); official constants when omitted
+  *
+  * Reconnect/restore is NOT a free pass on its own — the only free case is an
+  * already-open editable docId (signaled by isNewEditableDoc=false).
+@@ -107,12 +171,13 @@ function computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes) {
+  * Returns { allowed, reason, documentBudgetBytes, effectiveDocLimit }.
+  */
+ function checkAdmission(input) {
+-  const {heapStats, maxChangesSizeBytes, isMemoryRuntime, isView, isLiveViewer, openEditableDocs, isNewEditableDoc} = input;
++  const {heapStats, maxChangesSizeBytes, isMemoryRuntime, isView, isLiveViewer, openEditableDocs, isNewEditableDoc, policy} = input;
++  const p = policy || DEFAULT_POLICY;
+ 
+-  const documentBudgetBytes = computeDocumentBudget(maxChangesSizeBytes);
++  const documentBudgetBytes = computeDocumentBudget(maxChangesSizeBytes, p);
+   const heapLimitBytes = heapStats && heapStats.heap_size_limit ? heapStats.heap_size_limit : 0;
+   const heapUsedBytes = heapStats && heapStats.used_heap_size ? heapStats.used_heap_size : 0;
+-  const effectiveDocLimit = computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes);
++  const effectiveDocLimit = computeEffectiveDocLimit(heapLimitBytes, documentBudgetBytes, p);
+ 
+   if (!isMemoryRuntime) {
+     return {allowed: true, reason: 'not_memory_runtime', documentBudgetBytes, effectiveDocLimit};
+@@ -126,7 +191,7 @@ function checkAdmission(input) {
+   if (openEditableDocs >= effectiveDocLimit) {
+     return {allowed: false, reason: 'capacity', documentBudgetBytes, effectiveDocLimit};
+   }
+-  if (heapLimitBytes > 0 && heapUsedBytes + documentBudgetBytes > heapLimitBytes * HEAP_PRESSURE_RATIO) {
++  if (heapLimitBytes > 0 && heapUsedBytes + documentBudgetBytes > heapLimitBytes * p.heapPressureRatio) {
+     return {allowed: false, reason: 'heap_pressure', documentBudgetBytes, effectiveDocLimit};
+   }
+   return {allowed: true, reason: 'ok', documentBudgetBytes, effectiveDocLimit};
+@@ -171,6 +236,7 @@ module.exports = {
+   computeDocumentBudget,
+   computeEffectiveDocLimit,
+   checkAdmission,
++  resolvePolicy,
+   countOpenEditableDocs,
+   hasOpenEditableDoc,
+   getHeapStatsSafe,
+diff --git a/Common/sources/taskqueueMemory.js b/Common/sources/taskqueueMemory.js
+index dfffb14..813bb5d 100644
+--- a/Common/sources/taskqueueMemory.js
++++ b/Common/sources/taskqueueMemory.js
+@@ -33,6 +33,11 @@
+  * SPDX-License-Identifier: AGPL-3.0-only
+  */
+ 
++/*
++ * Modified by ReSource Pro, 2026-12: added passive per-period counters (getQueueStats) for the memory statistics log.
++ * Task delivery and acknowledgement behavior is unchanged.
++ */
++
+ /*
+  * In-process task queue for the public/community standalone runtime.
+  *
+@@ -83,6 +88,34 @@ class InprocBackend {
+     this.inFlight = new Set();
+     this.closed = false;
+     this.dispatching = false;
++    // passive counters for the current statistics period; never read by the delivery logic
++    this.stats = {added: 0, started: 0, completed: 0, maxWaitMs: 0, maxExecMs: 0};
++  }
++
++  /**
++   * Snapshot of queue length and per-period counters; optionally starts a new period.
++   * maxWaitMs covers tasks started in the period and tasks still waiting now.
++   * @param {boolean} [reset] clear the per-period counters after taking the snapshot
++   */
++  getStats(reset) {
++    const now = Date.now();
++    let maxWaitMs = this.stats.maxWaitMs;
++    for (const item of this.tasks) {
++      maxWaitMs = Math.max(maxWaitMs, now - item.enqueuedAt);
++    }
++    const snapshot = {
++      queued: this.tasks.length,
++      inFlight: this.inFlight.size,
++      added: this.stats.added,
++      started: this.stats.started,
++      completed: this.stats.completed,
++      maxWaitMs,
++      maxExecMs: this.stats.maxExecMs
++    };
++    if (reset) {
++      this.stats = {added: 0, started: 0, completed: 0, maxWaitMs: 0, maxExecMs: 0};
++    }
++    return snapshot;
+   }
+ 
+   /**
+@@ -99,8 +132,10 @@ class InprocBackend {
+       content: String(content),
+       priority: Number(priority) || 0,
+       headers: headers || {},
+-      expirationTimer: null
++      expirationTimer: null,
++      enqueuedAt: Date.now()
+     };
++    this.stats.added++;
+     let inserted = false;
+     for (let i = 0; i < this.tasks.length; i++) {
+       if (this.tasks[i].priority < item.priority) {
+@@ -215,10 +250,15 @@ class InprocBackend {
+       }
+ 
+       this.inFlight.add(receiver);
++      const startedAt = Date.now();
++      this.stats.started++;
++      this.stats.maxWaitMs = Math.max(this.stats.maxWaitMs, startedAt - item.enqueuedAt);
+       let acked = false;
+       const ack = () => {
+         if (acked) return;
+         acked = true;
++        this.stats.completed++;
++        this.stats.maxExecMs = Math.max(this.stats.maxExecMs, Date.now() - startedAt);
+         this.inFlight.delete(receiver);
+         this.scheduleDispatch();
+       };
+@@ -265,6 +305,14 @@ function getBackend() {
+   return backendSingleton;
+ }
+ 
++/**
++ * Queue length and per-period counters of the shared in-process queue.
++ * @param {boolean} [reset] start a new statistics period after the snapshot
++ */
++function getQueueStats(reset) {
++  return getBackend().getStats(reset);
++}
++
+ /**
+  * Test/diagnostic helper. Resets the singleton backend.
+  */
+@@ -374,3 +422,4 @@ class InprocTaskQueue extends events.EventEmitter {
+ 
+ module.exports = InprocTaskQueue;
+ module.exports._resetBackendForTests = _resetBackendForTests;
++module.exports.getQueueStats = getQueueStats;
+diff --git a/DocService/sources/DocsCoServer.js b/DocService/sources/DocsCoServer.js
+index dbdf777..8f83e60 100644
+--- a/DocService/sources/DocsCoServer.js
++++ b/DocService/sources/DocsCoServer.js
+@@ -32,6 +32,11 @@
+  *
+  * SPDX-License-Identifier: AGPL-3.0-only
+  */
++
++/*
++ * Modified by ReSource Pro, 2026-12: the community memory guard reads its parameters from rspExtensions.memoryGuard (see rspExtensions.js),
++ * appends the parameters in use to its rejection log, and counts rejections for the rsp memory stats log.
++ */
+ /*
+  -------------------------------------------------- --view-mode----------------------------------------------------- ------------
+  * 1) For the view mode, we update the page (without a quick transition) so that the user is not considered editable and does not
+@@ -104,6 +109,7 @@ const operationContext = require('./../../Common/sources/operationContext');
+ const tenantManager = require('./../../Common/sources/tenantManager');
+ const runtimeProfile = require('./../../Common/sources/runtime/profile');
+ const memoryGuard = require('./../../Common/sources/runtime/memoryGuard');
++const rspExtensions = require('./rspExtensions');
+ const {notificationTypes, ...notificationService} = require('../../Common/sources/notificationService');
+ const aiProxyHandler = require('./ai/aiProxyHandler');
+ const jwtService = require('./jwtService');
+@@ -735,19 +741,38 @@ function modifyConnectionEditorToView(ctx, conn) {
+   }
+   delete conn.coEditingMode;
+ }
+-function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer) {
++/**
++ * Guard parameters for the admission check; resolved before the (synchronous) check so no await sits between counting and admitting.
++ * @param {operationContext.Context} ctx
++ * @returns {Promise<object|null>} null outside the memory runtime
++ */
++async function resolveMemoryGuardSettings(ctx) {
++  if (!runtimeProfile.isMemoryRuntime()) {
++    return null;
++  }
++  try {
++    return await rspExtensions.resolveGuardSettings(ctx);
++  } catch (err) {
++    // never block a connection because of the optional extension; fall back to the official parameters
++    ctx.logger.error('rsp memory guard settings error: %s', err.stack);
++    return null;
++  }
++}
++function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer, guardSettings) {
+   if (!runtimeProfile.isMemoryRuntime() || !conn.user || conn.user.view || isLiveViewer) {
+     return;
+   }
+ 
+   const tenEditorForGuard = getEditorConfig(ctx);
++  const guardMaxChangesSize = guardSettings ? guardSettings.maxChangesSizeBytes : tenEditorForGuard.maxChangesSize;
+   const heapStats = memoryGuard.getHeapStatsSafe();
+   const isNewEditableDoc = !memoryGuard.hasOpenEditableDoc(connections, conn.docId, conn);
+   const openEditableDocs = memoryGuard.countOpenEditableDocs(connections, conn);
+ 
+   const verdict = memoryGuard.checkAdmission({
+     heapStats,
+-    maxChangesSizeBytes: tenEditorForGuard.maxChangesSize,
++    maxChangesSizeBytes: guardMaxChangesSize,
++    policy: guardSettings ? guardSettings.policy : undefined,
+     isMemoryRuntime: true,
+     isView: false,
+     isLiveViewer: false,
+@@ -759,15 +784,19 @@ function applyCommunityMemoryAdmission(ctx, conn, isLiveViewer) {
+     return;
+   }
+ 
++  rspExtensions.recordRejection(verdict.reason);
++  // the text is unchanged unless rspExtensions.memoryGuard is configured: the log pull script parses it
++  const policySuffix = guardSettings && guardSettings.configured ? rspExtensions.formatPolicySuffix(guardSettings.policy) : '';
+   ctx.logger.warn(
+-    'auth: forced view mode by community memory guard; reason = %s; docs = %d/%d; docBudgetMB = %s = max(maxChangesSize=%dMB/4, 20MB); heapMB = %d/%d',
++    'auth: forced view mode by community memory guard; reason = %s; docs = %d/%d; docBudgetMB = %s = max(maxChangesSize=%dMB/4, 20MB); heapMB = %d/%d%s',
+     verdict.reason,
+     openEditableDocs,
+     verdict.effectiveDocLimit,
+     (verdict.documentBudgetBytes / 1048576).toFixed(2),
+-    Math.round((tenEditorForGuard.maxChangesSize || 0) / 1048576),
++    Math.round((guardMaxChangesSize || 0) / 1048576),
+     Math.round((heapStats.used_heap_size || 0) / 1048576),
+-    Math.round((heapStats.heap_size_limit || 0) / 1048576)
++    Math.round((heapStats.heap_size_limit || 0) / 1048576),
++    policySuffix
+   );
+ 
+   conn.licenseType = constants.LICENSE_RESULT.NotEnoughResources;
+@@ -3144,7 +3173,10 @@ exports.install = function (server, app, callbackFunction) {
+       const c_LR = constants.LICENSE_RESULT;
+       conn.licenseType = c_LR.Success;
+       const isLiveViewer = utils.isLiveViewer(conn);
+-      applyCommunityMemoryAdmission(ctx, conn, isLiveViewer);
++      // only an editor admission needs the settings, so viewers keep the official timing
++      const needsGuardSettings = runtimeProfile.isMemoryRuntime() && conn.user && !conn.user.view && !isLiveViewer;
++      const memoryGuardSettings = needsGuardSettings ? yield resolveMemoryGuardSettings(ctx) : null;
++      applyCommunityMemoryAdmission(ctx, conn, isLiveViewer, memoryGuardSettings);
+ 
+       if (!conn.user.view || isLiveViewer) {
+         let licenseType = yield* _checkLicenseAuth(ctx, licenseInfo, conn.user.idOriginal, isLiveViewer);
+@@ -4993,6 +5025,9 @@ function getConnections() {
+ }
+ 
+ exports.getConnections = getConnections;
++// exposed for unit tests of the community memory guard
++exports.applyCommunityMemoryAdmission = applyCommunityMemoryAdmission;
++exports.resolveMemoryGuardSettings = resolveMemoryGuardSettings;
+ 
+ /**
+  * Get shutdown status
+diff --git a/DocService/sources/databaseConnectors/memoryConnector.js b/DocService/sources/databaseConnectors/memoryConnector.js
+index aed60d2..3af1ca2 100644
+--- a/DocService/sources/databaseConnectors/memoryConnector.js
++++ b/DocService/sources/databaseConnectors/memoryConnector.js
+@@ -33,6 +33,10 @@
+  * SPDX-License-Identifier: AGPL-3.0-only
+  */
+ 
++/*
++ * Modified by ReSource Pro, 2026-12: added getChangeStoreStats, a read-only per-document statistic over the change store.
++ */
++
+ /*
+  * In-memory persistence connector for the public/community standalone runtime.
+  *
+@@ -161,6 +165,28 @@ function getChangesPromise(ctx, docId, optStartIndex, optEndIndex, opt_time) {
+   return Promise.resolve(result);
+ }
+ 
++/**
++ * Read-only statistics over the change store. Does not copy or modify any change record.
++ * @returns {Array<{tenant: string, docId: string, count: number, chars: number}>} one entry per document that has changes;
++ *   chars is the sum of the change_data string lengths
++ */
++function getChangeStoreStats() {
++  const result = [];
++  for (const [key, list] of changeStore) {
++    if (!list || list.length === 0) {
++      continue;
++    }
++    let chars = 0;
++    for (const r of list) {
++      const data = r.change_data;
++      chars += data && typeof data.length === 'number' ? data.length : 0;
++    }
++    const sep = key.indexOf('\t');
++    result.push({tenant: key.slice(0, sep), docId: key.slice(sep + 1), count: list.length, chars});
++  }
++  return result;
++}
++
+ function isLockCriticalSection(id) {
+   return !!criticalSection[id];
+ }
+@@ -521,6 +547,7 @@ module.exports = {
+   getChangesIndexPromise,
+   getChangesPromise,
+   isLockCriticalSection,
++  getChangeStoreStats,
+   // Task result store (baseConnector-style helpers)
+   getDocumentsWithChanges,
+   upsert,
+diff --git a/DocService/sources/rspExtensions.js b/DocService/sources/rspExtensions.js
+new file mode 100644
+index 0000000..c764377
+--- /dev/null
++++ b/DocService/sources/rspExtensions.js
+@@ -0,0 +1,226 @@
++/*
++ * Added by ReSource Pro, 2026-12: reads the rspExtensions.memoryGuard block of runtime.json (memory guard parameters)
++ * and counts memory guard rejections for the rsp memory stats log.
++ * This file is part of a modified version of ONLYOFFICE Document Server and is licensed under the
++ * GNU Affero General Public License v3 (SPDX-License-Identifier: AGPL-3.0-only), the same license as the original Program.
++ */
++
++'use strict';
++
++const bytes = require('bytes');
++const config = require('config');
++const utils = require('../../Common/sources/utils');
++const memoryGuard = require('../../Common/sources/runtime/memoryGuard');
++const runtimeConfigManager = require('../../Common/sources/runtimeConfigManager');
++
++const CFG_MEMORY_GUARD = 'rspExtensions.memoryGuard';
++const CFG_MAX_CHANGES_SIZE = 'services.CoAuthoring.editor.maxChangesSize';
++const MB = 1024 * 1024;
++// bound for the de-duplication sets so a stream of changing values cannot grow them forever
++const MAX_WARN_KEYS = 200;
++
++// runtime.json field name -> memoryGuard policy field name; kind says how a raw value is parsed
++const PARAM_SPECS = [
++  {cfgName: 'budgetDivisor', policyName: 'budgetDivisor', kind: 'number'},
++  {cfgName: 'minDocumentBudget', policyName: 'minDocumentBudgetBytes', kind: 'bytes'},
++  {cfgName: 'baseReserve', policyName: 'baseReserveBytes', kind: 'bytes'},
++  {cfgName: 'heapCapacityRatio', policyName: 'heapCapacityRatio', kind: 'number'},
++  {cfgName: 'heapPressureRatio', policyName: 'heapPressureRatio', kind: 'number'}
++];
++
++const warnedKeys = new Set();
++// last settings obtained from a successful runtime.json read, reused while the file cannot be read
++let lastGood = null;
++let retainWarned = false;
++const rejectionCounts = {capacity: 0, heap_pressure: 0};
++
++function warnOnce(ctx, key, format, ...args) {
++  if (warnedKeys.has(key)) {
++    return;
++  }
++  if (warnedKeys.size >= MAX_WARN_KEYS) {
++    warnedKeys.clear();
++  }
++  warnedKeys.add(key);
++  ctx.logger.warn(format, ...args);
++}
++
++/**
++ * Turn a raw runtime.json value into a number for memoryGuard.resolvePolicy.
++ * Missing values stay undefined (official value, no warning); anything unparseable becomes NaN (invalid, warning).
++ * @param {*} raw value from runtime.json
++ * @param {'number'|'bytes'} kind how to parse a string
++ * @returns {number|undefined}
++ */
++function parseParam(raw, kind) {
++  if (raw === undefined || raw === null) {
++    return undefined;
++  }
++  if (typeof raw === 'number') {
++    return raw;
++  }
++  if (typeof raw === 'string' && raw.trim() !== '') {
++    const parsed = 'bytes' === kind ? bytes.parse(raw) : Number(raw);
++    return typeof parsed === 'number' && !Number.isNaN(parsed) ? parsed : NaN;
++  }
++  return NaN;
++}
++
++/**
++ * Pure: turn the rspExtensions.memoryGuard object into a validated policy.
++ * @param {object|undefined} rawBlock rspExtensions.memoryGuard from runtime.json
++ * @returns {{policy: object, invalid: Array<{name: string, raw: *}>, configured: boolean}}
++ */
++function parseMemoryGuardBlock(rawBlock) {
++  const configured = !!rawBlock && typeof rawBlock === 'object' && !Array.isArray(rawBlock);
++  const source = configured ? rawBlock : {};
++  const numeric = {};
++  for (const spec of PARAM_SPECS) {
++    numeric[spec.policyName] = parseParam(source[spec.cfgName], spec.kind);
++  }
++  const {policy, invalid} = memoryGuard.resolvePolicy(numeric);
++  const invalidNamed = invalid.map(item => {
++    const spec = PARAM_SPECS.find(s => s.policyName === item.name);
++    return {name: spec.cfgName, raw: source[spec.cfgName]};
++  });
++  return {policy, invalid: invalidNamed, configured};
++}
++
++/**
++ * Read the editor maxChangesSize in bytes the same way DocsCoServer.getEditorConfig does.
++ * @param {operationContext.Context} ctx context with the runtime config loaded
++ * @returns {number|null}
++ */
++function readMaxChangesSizeBytes(ctx) {
++  return bytes.parse(ctx.getCfg(CFG_MAX_CHANGES_SIZE, config.get(CFG_MAX_CHANGES_SIZE)));
++}
++
++function warnAboutMisconfiguration(ctx, settings) {
++  const {policy, maxChangesSizeBytes} = settings;
++  const heapLimit = memoryGuard.getHeapStatsSafe().heap_size_limit;
++  const officialBudget = memoryGuard.computeDocumentBudget(maxChangesSizeBytes);
++  const officialLimit = memoryGuard.computeEffectiveDocLimit(heapLimit, officialBudget);
++  const budget = memoryGuard.computeDocumentBudget(maxChangesSizeBytes, policy);
++  const limit = memoryGuard.computeEffectiveDocLimit(heapLimit, budget, policy);
++  if (limit < officialLimit) {
++    warnOnce(
++      ctx,
++      `lower-limit|${limit}|${officialLimit}|${JSON.stringify(policy)}`,
++      'rsp memory guard: %s gives a document limit of %d, lower than %d with the official parameters (heapMB = %d, docBudgetMB = %s); check the values',
++      CFG_MEMORY_GUARD,
++      limit,
++      officialLimit,
++      Math.round(heapLimit / MB),
++      (budget / MB).toFixed(2)
++    );
++  }
++  if (!(maxChangesSizeBytes > 0)) {
++    warnOnce(
++      ctx,
++      'max-changes-size-zero',
++      'rsp memory guard: services.CoAuthoring.editor.maxChangesSize is 0 or invalid while %s is set; 0 means unlimited changes on the client, do not use it',
++      CFG_MEMORY_GUARD
++    );
++  }
++}
++
++/**
++ * Obtain the guard policy and the maxChangesSize the guard must use.
++ *
++ * Reads runtime.json state through runtimeConfigManager.getConfig, which returns null when the file could not be read
++ * (absent, unmounted or an unstable read) and an object when it was read. The parameters and maxChangesSize come from that
++ * same object, never from ctx.getCfg, because the context may have been built from an earlier, different read.
++ * Values the object does not override fall back to the base configuration, as the merged context configuration does.
++ * When getConfig returns null, the settings from the last successful read are reused, including maxChangesSize.
++ * A file that was read but has no rspExtensions block deliberately restores the official parameters.
++ *
++ * @param {operationContext.Context} ctx operation context (used for logging and as the fallback maxChangesSize source)
++ * @returns {Promise<{policy: object, maxChangesSizeBytes: number|null, configured: boolean, retained: boolean}>}
++ */
++async function resolveGuardSettings(ctx) {
++  const runtimeConfig = await runtimeConfigManager.getConfig(ctx);
++  if (!runtimeConfig && lastGood) {
++    if (!retainWarned) {
++      retainWarned = true;
++      ctx.logger.warn('rsp memory guard: runtime.json could not be read, keeping the last valid guard parameters');
++    }
++    return {...lastGood, retained: true};
++  }
++  retainWarned = false;
++
++  // no read and nothing remembered: the context only sees the official values
++  const maxChangesSizeBytes = runtimeConfig
++    ? bytes.parse(utils.getImpl(runtimeConfig, CFG_MAX_CHANGES_SIZE) ?? config.get(CFG_MAX_CHANGES_SIZE))
++    : readMaxChangesSizeBytes(ctx);
++  const rawBlock = runtimeConfig ? utils.getImpl(runtimeConfig, CFG_MEMORY_GUARD) : undefined;
++  const {policy, invalid, configured} = parseMemoryGuardBlock(rawBlock);
++  for (const item of invalid) {
++    warnOnce(
++      ctx,
++      `invalid|${item.name}|${JSON.stringify(item.raw)}`,
++      'rsp memory guard: invalid %s.%s = %s, using the official value',
++      CFG_MEMORY_GUARD,
++      item.name,
++      JSON.stringify(item.raw)
++    );
++  }
++  const settings = {policy, maxChangesSizeBytes, configured};
++  if (configured) {
++    warnAboutMisconfiguration(ctx, settings);
++  }
++  // only a real read is remembered, so a failed read never overwrites the last valid settings
++  if (runtimeConfig) {
++    lastGood = settings;
++  }
++  return {...settings, retained: false};
++}
++
++/**
++ * Text appended to the rejection log when rspExtensions.memoryGuard is configured.
++ * @param {object} policy resolved policy
++ * @returns {string}
++ */
++function formatPolicySuffix(policy) {
++  const minMb = Number((policy.minDocumentBudgetBytes / MB).toFixed(2));
++  return `; rsp policy: divisor = ${policy.budgetDivisor}, minDocumentBudgetMB = ${minMb}`;
++}
++
++/**
++ * Count a guard rejection for the current statistics period.
++ * @param {string} reason verdict.reason (capacity or heap_pressure)
++ */
++function recordRejection(reason) {
++  if (Object.hasOwn(rejectionCounts, reason)) {
++    rejectionCounts[reason]++;
++  }
++}
++
++/**
++ * Return the rejection counts of the period that just ended and start a new one.
++ * @returns {{capacity: number, heap_pressure: number}}
++ */
++function drainRejections() {
++  const snapshot = {...rejectionCounts};
++  rejectionCounts.capacity = 0;
++  rejectionCounts.heap_pressure = 0;
++  return snapshot;
++}
++
++function _resetForTests() {
++  warnedKeys.clear();
++  lastGood = null;
++  retainWarned = false;
++  rejectionCounts.capacity = 0;
++  rejectionCounts.heap_pressure = 0;
++}
++
++module.exports = {
++  parseParam,
++  parseMemoryGuardBlock,
++  readMaxChangesSizeBytes,
++  resolveGuardSettings,
++  formatPolicySuffix,
++  recordRejection,
++  drainRejections,
++  _resetForTests
++};
+diff --git a/DocService/sources/rspMemoryStats.js b/DocService/sources/rspMemoryStats.js
+new file mode 100644
+index 0000000..a15d95f
+--- /dev/null
++++ b/DocService/sources/rspMemoryStats.js
+@@ -0,0 +1,439 @@
++/*
++ * Added by ReSource Pro, 2026-12: periodic "rsp memory stats" log line for the in-memory runtime
++ * (heap, connections, memory guard, change volume, garbage collection, event loop delay, conversions).
++ * This file is part of a modified version of ONLYOFFICE Document Server and is licensed under the
++ * GNU Affero General Public License v3 (SPDX-License-Identifier: AGPL-3.0-only), the same license as the original Program.
++ */
++
++'use strict';
++
++const v8 = require('v8');
++const {PerformanceObserver, monitorEventLoopDelay, constants: perfConstants} = require('perf_hooks');
++const operationContext = require('../../Common/sources/operationContext');
++const memoryGuard = require('../../Common/sources/runtime/memoryGuard');
++const taskQueueMemory = require('../../Common/sources/taskqueueMemory');
++const memoryConnector = require('./databaseConnectors/memoryConnector');
++const rspExtensions = require('./rspExtensions');
++
++const CFG_INTERVAL = 'rspExtensions.memoryStats.intervalSeconds';
++const CFG_TOP_DOCS = 'rspExtensions.memoryStats.topDocs';
++const LOG_PREFIX = 'rsp memory stats';
++const DEFAULT_INTERVAL_SECONDS = 300;
++const MIN_INTERVAL_SECONDS = 10;
++const DEFAULT_TOP_DOCS = 3;
++const MAX_TOP_DOCS = 10;
++const FIRST_DELAY_MS = 60 * 1000;
++const RECHECK_DELAY_MS = 60 * 1000;
++// production log format truncates a message at 10000 characters
++const MAX_MESSAGE_LENGTH = 9800;
++const MB = 1024 * 1024;
++const NS_PER_MS = 1e6;
++
++const PROCESS_START_ISO = new Date(Date.now() - process.uptime() * 1000).toISOString();
++
++let timer = null;
++let started = false;
++let failureWarned = false;
++let periodStartMs = Date.now();
++let gcObserver = null;
++let loopHistogram = null;
++let gcTracker = null;
++let getConnectionsFn = () => [];
++
++function toMB(value) {
++  return Math.round((value / MB) * 10) / 10;
++}
++
++/**
++ * Nearest-rank percentile of an ascending sorted array.
++ * @param {number[]} sortedAsc
++ * @param {number} p 0..100
++ * @returns {number} 0 for an empty array
++ */
++function percentile(sortedAsc, p) {
++  if (sortedAsc.length === 0) {
++    return 0;
++  }
++  const rank = Math.max(1, Math.ceil((p / 100) * sortedAsc.length));
++  return sortedAsc[Math.min(rank, sortedAsc.length) - 1];
++}
++
++/**
++ * Summarize the per-document change statistics.
++ * @param {Array<{docId: string, count: number, chars: number}>} docStats from memoryConnector.getChangeStoreStats
++ * @param {number} topDocs how many of the largest documents to list
++ * @param {Set<string>} editingDocIds docIds that currently have an editable connection
++ * @returns {object} only document keys are reported, never users
++ */
++function summarizeChanges(docStats, topDocs, editingDocIds) {
++  const chars = docStats.map(d => d.chars).sort((a, b) => a - b);
++  let totalCount = 0;
++  let totalChars = 0;
++  let orphanDocs = 0;
++  let orphanChars = 0;
++  for (const d of docStats) {
++    totalCount += d.count;
++    totalChars += d.chars;
++    if (!editingDocIds.has(d.docId)) {
++      orphanDocs++;
++      orphanChars += d.chars;
++    }
++  }
++  const top = [...docStats]
++    .sort((a, b) => b.chars - a.chars)
++    .slice(0, topDocs)
++    .map(d => ({key: d.docId, count: d.count, chars: d.chars}));
++  return {
++    docs: docStats.length,
++    count: totalCount,
++    chars: totalChars,
++    docChars: {p50: percentile(chars, 50), p90: percentile(chars, 90), p99: percentile(chars, 99), max: chars.length ? chars[chars.length - 1] : 0},
++    top,
++    noEditorDocs: orphanDocs,
++    noEditorChars: orphanChars
++  };
++}
++
++/**
++ * Count editor and read-only connections; a connection counts as editing under the same rule as the memory guard.
++ * @param {Array<object>} connections
++ * @returns {{editing: number, viewing: number, editableDocIds: Set<string>}}
++ */
++function summarizeConnections(connections) {
++  const editableDocIds = new Set();
++  let editing = 0;
++  let viewing = 0;
++  for (const c of connections || []) {
++    if (!c || !c.user) {
++      continue;
++    }
++    if (!c.user.view && !c.isCloseCoAuthoring) {
++      editing++;
++      if (c.docId) {
++        editableDocIds.add(c.docId);
++      }
++    } else {
++      viewing++;
++    }
++  }
++  return {editing, viewing, editableDocIds};
++}
++
++/**
++ * Read an integer from an environment value; null when missing or not a number.
++ * @param {string|undefined} value
++ * @returns {number|null}
++ */
++function parseEnvNumber(value) {
++  if (value === undefined || value === null || String(value).trim() === '') {
++    return null;
++  }
++  const n = Number(value);
++  return Number.isFinite(n) ? n : null;
++}
++
++/**
++ * Heap settings passed by the start script through the environment.
++ * @param {object} env process.env or a stand-in
++ * @returns {{settingMB: number|null, source: string|null, runtimeValue: number|string|null, machineMemMB: number|null}}
++ */
++function readHeapSettingFromEnv(env) {
++  const runtimeRaw = env.RSP_HEAP_RUNTIME_VALUE;
++  const runtimeNumber = parseEnvNumber(runtimeRaw);
++  const hasRuntimeRaw = runtimeRaw !== undefined && String(runtimeRaw).trim() !== '';
++  return {
++    settingMB: parseEnvNumber(env.RSP_HEAP_SETTING_MB),
++    source: env.RSP_HEAP_SOURCE ? String(env.RSP_HEAP_SOURCE) : null,
++    runtimeValue: runtimeNumber !== null ? runtimeNumber : hasRuntimeRaw ? String(runtimeRaw) : null,
++    machineMemMB: parseEnvNumber(env.RSP_MACHINE_MEM_MB)
++  };
++}
++
++/**
++ * Read the stats interval and top document count from a context whose runtime config is loaded.
++ * @param {operationContext.Context} ctx
++ * @returns {{intervalSeconds: number, topDocs: number}} intervalSeconds 0 means paused
++ */
++function readStatsConfig(ctx) {
++  return normalizeStatsConfig(ctx.getCfg(CFG_INTERVAL, DEFAULT_INTERVAL_SECONDS), ctx.getCfg(CFG_TOP_DOCS, DEFAULT_TOP_DOCS));
++}
++
++function normalizeStatsConfig(rawInterval, rawTopDocs) {
++  let intervalSeconds = Number(rawInterval);
++  if (!Number.isFinite(intervalSeconds) || intervalSeconds < 0) {
++    intervalSeconds = DEFAULT_INTERVAL_SECONDS;
++  } else if (intervalSeconds > 0) {
++    intervalSeconds = Math.max(MIN_INTERVAL_SECONDS, intervalSeconds);
++  }
++  let topDocs = Math.floor(Number(rawTopDocs));
++  if (!Number.isFinite(topDocs)) {
++    topDocs = DEFAULT_TOP_DOCS;
++  }
++  return {intervalSeconds, topDocs: Math.min(MAX_TOP_DOCS, Math.max(0, topDocs))};
++}
++
++/**
++ * Accumulates garbage collection entries of one period.
++ */
++class GcTracker {
++  constructor() {
++    this.heapUsedAfterMajorGc = null;
++    this.heapAfterMajorGcAtMs = null;
++    this.reset();
++  }
++  reset() {
++    this.major = {count: 0, totalMs: 0, maxMs: 0};
++    this.minor = {count: 0, totalMs: 0, maxMs: 0};
++    this.other = {count: 0, totalMs: 0, maxMs: 0};
++  }
++  /**
++   * @param {number} kind perf_hooks.constants.NODE_PERFORMANCE_GC_* value
++   * @param {number} durationMs
++   * @param {number} [heapUsedBytes] used heap observed when the entry was delivered
++   * @param {number} [nowMs]
++   */
++  record(kind, durationMs, heapUsedBytes, nowMs) {
++    let bucket = this.other;
++    if (kind === perfConstants.NODE_PERFORMANCE_GC_MAJOR) {
++      bucket = this.major;
++      if (heapUsedBytes !== undefined) {
++        this.heapUsedAfterMajorGc = heapUsedBytes;
++        this.heapAfterMajorGcAtMs = nowMs === undefined ? Date.now() : nowMs;
++      }
++    } else if (kind === perfConstants.NODE_PERFORMANCE_GC_MINOR) {
++      bucket = this.minor;
++    }
++    bucket.count++;
++    bucket.totalMs += durationMs;
++    bucket.maxMs = Math.max(bucket.maxMs, durationMs);
++  }
++  /**
++   * @returns {{major: object, minor: object, other: object}} counters of the period; starts a new period
++   */
++  drain() {
++    const round = b => ({count: b.count, totalMs: Math.round(b.totalMs), maxMs: Math.round(b.maxMs)});
++    const snapshot = {major: round(this.major), minor: round(this.minor), other: round(this.other)};
++    this.reset();
++    return snapshot;
++  }
++}
++
++/**
++ * Keep the serialized message under the log truncation limit by dropping the top document list first.
++ * @param {object} obj stats object; obj.changes.top is shortened in place when needed
++ * @returns {string} JSON text
++ */
++function fitJson(obj) {
++  let text = JSON.stringify(obj);
++  const top = obj.changes && obj.changes.top;
++  while (text.length + LOG_PREFIX.length + 2 > MAX_MESSAGE_LENGTH && Array.isArray(top) && top.length > 0) {
++    top.pop();
++    text = JSON.stringify(obj);
++  }
++  return text;
++}
++
++function startObservers() {
++  gcTracker = new GcTracker();
++  try {
++    gcObserver = new PerformanceObserver(list => {
++      const heapUsed = v8.getHeapStatistics().used_heap_size;
++      for (const entry of list.getEntries()) {
++        const kind = entry.detail && entry.detail.kind !== undefined ? entry.detail.kind : entry.kind;
++        gcTracker.record(kind, entry.duration, heapUsed);
++      }
++    });
++    gcObserver.observe({entryTypes: ['gc']});
++  } catch (err) {
++    gcObserver = null;
++    operationContext.global.logger.warn('rsp memory stats: gc observer is not available: %s', err.message);
++  }
++  loopHistogram = monitorEventLoopDelay({resolution: 20});
++  loopHistogram.enable();
++}
++
++function collectHeap(env) {
++  const heapStats = v8.getHeapStatistics();
++  const mem = process.memoryUsage();
++  const afterMajor = gcTracker.heapUsedAfterMajorGc;
++  return {
++    usedMB: toMB(heapStats.used_heap_size),
++    totalMB: toMB(heapStats.total_heap_size),
++    limitMB: toMB(heapStats.heap_size_limit),
++    afterMajorGcMB: afterMajor === null ? null : toMB(afterMajor),
++    afterMajorGcAgeSec: gcTracker.heapAfterMajorGcAtMs === null ? null : Math.round((Date.now() - gcTracker.heapAfterMajorGcAtMs) / 1000),
++    rssMB: toMB(mem.rss),
++    externalMB: toMB(mem.external),
++    arrayBuffersMB: toMB(mem.arrayBuffers),
++    setting: readHeapSettingFromEnv(env)
++  };
++}
++
++function collectGuard(settings, heapLimitBytes) {
++  const p = settings.policy;
++  const budget = memoryGuard.computeDocumentBudget(settings.maxChangesSizeBytes, p);
++  return {
++    budgetMB: toMB(budget),
++    docLimit: memoryGuard.computeEffectiveDocLimit(heapLimitBytes, budget, p),
++    configured: settings.configured,
++    retained: settings.retained,
++    maxChangesSizeMB: toMB(settings.maxChangesSizeBytes || 0),
++    divisor: p.budgetDivisor,
++    minBudgetMB: toMB(p.minDocumentBudgetBytes),
++    baseReserveMB: toMB(p.baseReserveBytes),
++    capacityRatio: p.heapCapacityRatio,
++    pressureRatio: p.heapPressureRatio
++  };
++}
++
++function nsToMs(ns) {
++  return Number.isFinite(ns) && ns < Number.MAX_SAFE_INTEGER ? Math.round(ns / NS_PER_MS) : 0;
++}
++
++function collectEventLoop() {
++  const snapshot = {p99Ms: nsToMs(loopHistogram.percentile(99)), maxMs: nsToMs(loopHistogram.max)};
++  loopHistogram.reset();
++  return snapshot;
++}
++
++/**
++ * Gather one statistics snapshot. Heavy parts (change store walk) are timed by the caller through elapsedMs.
++ * @param {operationContext.Context} ctx context with the runtime config loaded
++ * @param {number} topDocs
++ * @returns {Promise<object>}
++ */
++async function collectStats(ctx, topDocs) {
++  const startedAt = Date.now();
++  if (!gcTracker || !loopHistogram) {
++    startObservers();
++  }
++  const connections = getConnectionsFn();
++  const conn = summarizeConnections(connections);
++  const settings = await rspExtensions.resolveGuardSettings(ctx);
++  const heap = collectHeap(process.env);
++  const changes = summarizeChanges(memoryConnector.getChangeStoreStats(), topDocs, conn.editableDocIds);
++  const queue = taskQueueMemory.getQueueStats(true);
++  const periodSeconds = Math.round((startedAt - periodStartMs) / 1000);
++  periodStartMs = startedAt;
++  const stats = {
++    v: 1,
++    periodSeconds,
++    startTime: PROCESS_START_ISO,
++    uptimeSeconds: Math.round(process.uptime()),
++    heap,
++    connections: {
++      editableDocs: memoryGuard.countOpenEditableDocs(connections),
++      editing: conn.editing,
++      viewing: conn.viewing
++    },
++    guard: collectGuard(settings, v8.getHeapStatistics().heap_size_limit),
++    rejections: rspExtensions.drainRejections(),
++    changes,
++    gc: gcTracker.drain(),
++    eventLoop: collectEventLoop(),
++    conversion: {
++      tasks: queue.added,
++      started: queue.started,
++      completed: queue.completed,
++      queued: queue.queued,
++      inFlight: queue.inFlight,
++      maxWaitMs: queue.maxWaitMs,
++      maxExecMs: queue.maxExecMs
++    }
++  };
++  stats.elapsedMs = Date.now() - startedAt;
++  return stats;
++}
++
++/** Throw away the counters of a paused period so the first line after a pause covers a short, known period. */
++function discardPeriod() {
++  periodStartMs = Date.now();
++  gcTracker.drain();
++  rspExtensions.drainRejections();
++  taskQueueMemory.getQueueStats(true);
++  loopHistogram.reset();
++}
++
++/**
++ * One timer tick: fresh context with the runtime config loaded, then read the settings and log one line.
++ * @param {function(): operationContext.Context} [createContext] context factory, replaceable in tests
++ * @returns {Promise<number>} delay in milliseconds before the next tick
++ */
++async function runOnce(createContext = () => new operationContext.Context()) {
++  const ctx = createContext();
++  await ctx.initTenantCache();
++  const {intervalSeconds, topDocs} = readStatsConfig(ctx);
++  if (intervalSeconds === 0) {
++    discardPeriod();
++    return RECHECK_DELAY_MS;
++  }
++  const stats = await collectStats(ctx, topDocs);
++  ctx.logger.warn('%s: %s', LOG_PREFIX, fitJson(stats));
++  return intervalSeconds * 1000;
++}
++
++function schedule(delayMs) {
++  timer = setTimeout(async () => {
++    let nextDelay = RECHECK_DELAY_MS;
++    try {
++      nextDelay = await runOnce();
++      failureWarned = false;
++    } catch (err) {
++      if (!failureWarned) {
++        failureWarned = true;
++        operationContext.global.logger.warn('%s: collection failed, will retry: %s', LOG_PREFIX, err && err.stack);
++      }
++    }
++    schedule(nextDelay);
++  }, delayMs);
++  timer.unref();
++}
++
++/**
++ * Start the periodic statistics. Does nothing outside the in-memory runtime and when already started.
++ * @param {{getConnections: function(): Array<object>}} deps connection list provider (DocsCoServer.getConnections)
++ */
++function start(deps) {
++  if (started || !memoryGuard.isMemoryRuntime()) {
++    return;
++  }
++  started = true;
++  if (deps && typeof deps.getConnections === 'function') {
++    getConnectionsFn = deps.getConnections;
++  }
++  periodStartMs = Date.now();
++  startObservers();
++  schedule(FIRST_DELAY_MS);
++}
++
++function stop() {
++  started = false;
++  if (timer) {
++    clearTimeout(timer);
++    timer = null;
++  }
++  if (gcObserver) {
++    gcObserver.disconnect();
++    gcObserver = null;
++  }
++  gcTracker = null;
++  if (loopHistogram) {
++    loopHistogram.disable();
++    loopHistogram = null;
++  }
++}
++
++module.exports = {
++  start,
++  stop,
++  percentile,
++  summarizeChanges,
++  summarizeConnections,
++  parseEnvNumber,
++  readHeapSettingFromEnv,
++  normalizeStatsConfig,
++  fitJson,
++  GcTracker,
++  collectStats,
++  _runOnce: runOnce
++};
+diff --git a/DocService/sources/server.js b/DocService/sources/server.js
+index 9c04cc3..75f55ef 100644
+--- a/DocService/sources/server.js
++++ b/DocService/sources/server.js
+@@ -32,6 +32,10 @@
+  *
+  * SPDX-License-Identifier: AGPL-3.0-only
+  */
++
++/*
++ * Modified by ReSource Pro, 2026-12: starts the rsp memory stats timer (rspMemoryStats.js) once the server has been installed.
++ */
+ 'use strict';
+ 
+ const moduleReloader = require('./../../Common/sources/moduleReloader');
+@@ -55,6 +59,7 @@ const convertFromFile = require('./convertFromFile');
+ const fileUploaderService = require('./fileuploaderservice');
+ const wopiClient = require('./wopiClient');
+ const embeddedConverter = require('./embeddedConverter');
++const rspMemoryStats = require('./rspMemoryStats');
+ const constants = require('./../../Common/sources/constants');
+ const utils = require('./../../Common/sources/utils');
+ const commonDefines = require('./../../Common/sources/commondefines');
+@@ -199,6 +204,13 @@ docsCoServer.install(server, app, () => {
+     operationContext.global.logger.error('embeddedConverter.start error: %s', err && err.stack);
+   });
+ 
++  // Periodic memory statistics log; a no-op outside the in-memory runtime, and it never throws into the server.
++  try {
++    rspMemoryStats.start({getConnections: docsCoServer.getConnections});
++  } catch (err) {
++    operationContext.global.logger.warn('rspMemoryStats.start error: %s', err && err.stack);
++  }
++
+   server.listen(config.get('services.CoAuthoring.server.port'), config.get('services.CoAuthoring.server.host'), () => {
+     const address = server.address();
+     operationContext.global.logger.warn(
+diff --git a/tests/unit/rspExtensions.tests.js b/tests/unit/rspExtensions.tests.js
+new file mode 100644
+index 0000000..83099bb
+--- /dev/null
++++ b/tests/unit/rspExtensions.tests.js
+@@ -0,0 +1,361 @@
++/*
++ * Added by ReSource Pro, 2026-12: tests for DocService/sources/rspExtensions.js and for the memory guard rejection log in DocsCoServer.
++ * Licensed under the GNU Affero General Public License v3 (SPDX-License-Identifier: AGPL-3.0-only), like the original Program.
++ */
++
++'use strict';
++
++const {describe, beforeEach, afterEach, test, expect, jest} = require('@jest/globals');
++const path = require('path');
++
++process.env.NODE_CONFIG_DIR = process.env.NODE_CONFIG_DIR || path.join(__dirname, '..', '..', 'Common', 'config');
++
++const utils = require('../../Common/sources/utils');
++const runtimeConfigManager = require('../../Common/sources/runtimeConfigManager');
++const runtimeProfile = require('../../Common/sources/runtime/profile');
++const memoryGuard = require('../../Common/sources/runtime/memoryGuard');
++const rspExtensions = require('../../DocService/sources/rspExtensions');
++const docsCoServer = require('../../DocService/sources/DocsCoServer');
++
++const MB = 1024 * 1024;
++
++function createCtx(cfg) {
++  return {
++    getCfg(key, fallback) {
++      return utils.getImpl(cfg, key) ?? fallback;
++    },
++    logger: {trace: jest.fn(), debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn()}
++  };
++}
++
++describe('rspExtensions.parseParam', () => {
++  test('missing values stay undefined', () => {
++    expect(rspExtensions.parseParam(undefined, 'bytes')).toBeUndefined();
++    expect(rspExtensions.parseParam(null, 'number')).toBeUndefined();
++  });
++
++  test('numbers pass through, strings are parsed by kind', () => {
++    expect(rspExtensions.parseParam(8, 'number')).toBe(8);
++    expect(rspExtensions.parseParam('8', 'number')).toBe(8);
++    expect(rspExtensions.parseParam(10 * MB, 'bytes')).toBe(10 * MB);
++    expect(rspExtensions.parseParam('10MB', 'bytes')).toBe(10 * MB);
++    expect(rspExtensions.parseParam('5.75MB', 'bytes')).toBe(Math.floor(5.75 * MB));
++    expect(rspExtensions.parseParam('1GB', 'bytes')).toBe(1024 * MB);
++  });
++
++  test('unparseable values become NaN so the policy validation reports them', () => {
++    expect(rspExtensions.parseParam('abc', 'bytes')).toBeNaN();
++    expect(rspExtensions.parseParam('abc', 'number')).toBeNaN();
++    expect(rspExtensions.parseParam('', 'bytes')).toBeNaN();
++    expect(rspExtensions.parseParam({}, 'bytes')).toBeNaN();
++    expect(rspExtensions.parseParam(true, 'number')).toBeNaN();
++  });
++});
++
++describe('rspExtensions.parseMemoryGuardBlock', () => {
++  test('a missing block is not configured and gives the official policy', () => {
++    const res = rspExtensions.parseMemoryGuardBlock(undefined);
++    expect(res.configured).toBe(false);
++    expect(res.invalid).toEqual([]);
++    expect(res.policy).toEqual(memoryGuard.resolvePolicy({}).policy);
++  });
++
++  test('non-object blocks are not configured', () => {
++    expect(rspExtensions.parseMemoryGuardBlock('x').configured).toBe(false);
++    expect(rspExtensions.parseMemoryGuardBlock([]).configured).toBe(false);
++    expect(rspExtensions.parseMemoryGuardBlock(null).configured).toBe(false);
++  });
++
++  test('string sizes are converted to bytes and keep runtime.json names in the invalid list', () => {
++    const res = rspExtensions.parseMemoryGuardBlock({
++      minDocumentBudget: '10MB',
++      baseReserve: '512MB',
++      budgetDivisor: 5,
++      heapCapacityRatio: 2,
++      heapPressureRatio: 'x'
++    });
++    expect(res.configured).toBe(true);
++    expect(res.policy.minDocumentBudgetBytes).toBe(10 * MB);
++    expect(res.policy.baseReserveBytes).toBe(512 * MB);
++    expect(res.policy.budgetDivisor).toBe(5);
++    expect(res.policy.heapCapacityRatio).toBe(1);
++    expect(res.policy.heapPressureRatio).toBe(0.9);
++    expect(res.invalid).toEqual([
++      {name: 'heapCapacityRatio', raw: 2},
++      {name: 'heapPressureRatio', raw: 'x'}
++    ]);
++  });
++
++  test('an unparseable size is reported with its original text', () => {
++    const res = rspExtensions.parseMemoryGuardBlock({minDocumentBudget: 'ten megabytes', baseReserve: '100GB'});
++    expect(res.policy.minDocumentBudgetBytes).toBe(20 * MB);
++    expect(res.policy.baseReserveBytes).toBe(256 * MB);
++    expect(res.invalid).toEqual([
++      {name: 'minDocumentBudget', raw: 'ten megabytes'},
++      {name: 'baseReserve', raw: '100GB'}
++    ]);
++  });
++});
++
++describe('rspExtensions.readMaxChangesSizeBytes', () => {
++  test('uses the context value when present and the default config otherwise', () => {
++    expect(rspExtensions.readMaxChangesSizeBytes(createCtx({services: {CoAuthoring: {editor: {maxChangesSize: '40MB'}}}}))).toBe(40 * MB);
++    expect(rspExtensions.readMaxChangesSizeBytes(createCtx({}))).toBe(150 * MB);
++  });
++});
++
++describe('rspExtensions.resolveGuardSettings', () => {
++  let getConfigSpy;
++
++  beforeEach(() => {
++    rspExtensions._resetForTests();
++    getConfigSpy = jest.spyOn(runtimeConfigManager, 'getConfig');
++    jest.spyOn(memoryGuard, 'getHeapStatsSafe').mockReturnValue({heap_size_limit: 3632 * MB, used_heap_size: 0});
++  });
++
++  afterEach(() => {
++    jest.restoreAllMocks();
++  });
++
++  // runtime.json content as returned by runtimeConfigManager.getConfig; the context always sees the official defaults here
++  const cfgWith = (block, maxChangesSize = '40MB') => ({rspExtensions: {memoryGuard: block}, services: {CoAuthoring: {editor: {maxChangesSize}}}});
++
++  test('not configured: official policy, no warning', async () => {
++    getConfigSpy.mockResolvedValue({});
++    const ctx = createCtx({});
++    const res = await rspExtensions.resolveGuardSettings(ctx);
++    expect(res.configured).toBe(false);
++    expect(res.retained).toBe(false);
++    expect(res.maxChangesSizeBytes).toBe(150 * MB);
++    expect(res.policy).toEqual(memoryGuard.resolvePolicy({}).policy);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++  });
++
++  test('configured: policy parsed from the object getConfig returned, not from the context', async () => {
++    getConfigSpy.mockResolvedValue(cfgWith({minDocumentBudget: '10MB'}));
++    // the context holds the official defaults, as after an earlier failed read
++    const ctx = createCtx({});
++    const res = await rspExtensions.resolveGuardSettings(ctx);
++    expect(res.configured).toBe(true);
++    expect(res.retained).toBe(false);
++    expect(res.policy.minDocumentBudgetBytes).toBe(10 * MB);
++    expect(res.maxChangesSizeBytes).toBe(40 * MB);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++  });
++
++  test('an invalid value is warned once per name and value', async () => {
++    getConfigSpy.mockResolvedValue(cfgWith({budgetDivisor: 0}));
++    const ctx = createCtx({});
++    await rspExtensions.resolveGuardSettings(ctx);
++    await rspExtensions.resolveGuardSettings(ctx);
++    await rspExtensions.resolveGuardSettings(ctx);
++    const invalidWarns = ctx.logger.warn.mock.calls.filter(c => String(c[0]).includes('invalid'));
++    expect(invalidWarns).toHaveLength(1);
++    expect(invalidWarns[0].slice(1)).toEqual(['rspExtensions.memoryGuard', 'budgetDivisor', '0']);
++
++    getConfigSpy.mockResolvedValue(cfgWith({budgetDivisor: -3}));
++    const ctx2 = createCtx({});
++    await rspExtensions.resolveGuardSettings(ctx2);
++    expect(ctx2.logger.warn.mock.calls.filter(c => String(c[0]).includes('invalid'))).toHaveLength(1);
++  });
++
++  test('a limit lower than the official one is warned once per value', async () => {
++    // baseReserve 4GB is a valid value but exceeds the 3632MB heap, so the limit becomes 0
++    getConfigSpy.mockResolvedValue(cfgWith({baseReserve: '4GB'}));
++    const ctx = createCtx({});
++    await rspExtensions.resolveGuardSettings(ctx);
++    await rspExtensions.resolveGuardSettings(ctx);
++    const warns = ctx.logger.warn.mock.calls.filter(c => String(c[0]).includes('lower than'));
++    expect(warns).toHaveLength(1);
++    expect(warns[0][2]).toBe(0);
++    expect(warns[0][3]).toBe(168);
++  });
++
++  test('maxChangesSize 0 with the block configured is warned once', async () => {
++    getConfigSpy.mockResolvedValue(cfgWith({minDocumentBudget: '10MB'}, 0));
++    const ctx = createCtx({});
++    await rspExtensions.resolveGuardSettings(ctx);
++    await rspExtensions.resolveGuardSettings(ctx);
++    expect(ctx.logger.warn.mock.calls.filter(c => String(c[0]).includes('maxChangesSize is 0'))).toHaveLength(1);
++  });
++
++  test('maxChangesSize 0 without the block is not warned', async () => {
++    getConfigSpy.mockResolvedValue({services: {CoAuthoring: {editor: {maxChangesSize: 0}}}});
++    const ctx = createCtx({});
++    const res = await rspExtensions.resolveGuardSettings(ctx);
++    expect(res.maxChangesSizeBytes).toBe(0);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++  });
++
++  test('when runtime.json cannot be read the last valid parameters and maxChangesSize are reused', async () => {
++    getConfigSpy.mockResolvedValueOnce(cfgWith({minDocumentBudget: '10MB'}));
++    const good = await rspExtensions.resolveGuardSettings(createCtx({}));
++    expect(good.retained).toBe(false);
++
++    // the failed read leaves the context with defaults only
++    getConfigSpy.mockResolvedValue(null);
++    const ctx = createCtx({});
++    const res = await rspExtensions.resolveGuardSettings(ctx);
++    expect(res.retained).toBe(true);
++    expect(res.configured).toBe(true);
++    expect(res.policy.minDocumentBudgetBytes).toBe(10 * MB);
++    expect(res.maxChangesSizeBytes).toBe(40 * MB);
++    expect(memoryGuard.computeDocumentBudget(res.maxChangesSizeBytes, res.policy)).toBe(10 * MB);
++    expect(memoryGuard.computeEffectiveDocLimit(3632 * MB, 10 * MB, res.policy)).toBe(337);
++
++    // one warning per failure episode
++    await rspExtensions.resolveGuardSettings(ctx);
++    expect(ctx.logger.warn.mock.calls.filter(c => String(c[0]).includes('could not be read'))).toHaveLength(1);
++  });
++
++  test('after a failure the next successful read takes over and a later failure warns again', async () => {
++    getConfigSpy.mockResolvedValueOnce(cfgWith({minDocumentBudget: '10MB'}));
++    await rspExtensions.resolveGuardSettings(createCtx({}));
++    getConfigSpy.mockResolvedValueOnce(null);
++    const failCtx = createCtx({});
++    await rspExtensions.resolveGuardSettings(failCtx);
++
++    getConfigSpy.mockResolvedValueOnce(cfgWith({minDocumentBudget: '12MB'}, '48MB'));
++    const recovered = await rspExtensions.resolveGuardSettings(createCtx({}));
++    expect(recovered.retained).toBe(false);
++    expect(recovered.policy.minDocumentBudgetBytes).toBe(12 * MB);
++
++    getConfigSpy.mockResolvedValueOnce(null);
++    const res = await rspExtensions.resolveGuardSettings(failCtx);
++    expect(res.policy.minDocumentBudgetBytes).toBe(12 * MB);
++    expect(res.maxChangesSizeBytes).toBe(48 * MB);
++    expect(failCtx.logger.warn.mock.calls.filter(c => String(c[0]).includes('could not be read'))).toHaveLength(2);
++  });
++
++  test('a file that was read but has no rspExtensions restores the official parameters and updates the remembered settings', async () => {
++    getConfigSpy.mockResolvedValueOnce(cfgWith({minDocumentBudget: '10MB'}));
++    await rspExtensions.resolveGuardSettings(createCtx({}));
++
++    getConfigSpy.mockResolvedValueOnce({});
++    const res = await rspExtensions.resolveGuardSettings(createCtx({}));
++    expect(res.retained).toBe(false);
++    expect(res.configured).toBe(false);
++    expect(res.policy.minDocumentBudgetBytes).toBe(20 * MB);
++    expect(res.maxChangesSizeBytes).toBe(150 * MB);
++
++    // the official settings are now the last good ones
++    getConfigSpy.mockResolvedValueOnce(null);
++    const kept = await rspExtensions.resolveGuardSettings(createCtx({}));
++    expect(kept.retained).toBe(true);
++    expect(kept.configured).toBe(false);
++    expect(kept.policy.minDocumentBudgetBytes).toBe(20 * MB);
++  });
++
++  test('a failed read with nothing remembered yields the official settings from the context', async () => {
++    getConfigSpy.mockResolvedValue(null);
++    const ctx = createCtx({});
++    const res = await rspExtensions.resolveGuardSettings(ctx);
++    expect(res.retained).toBe(false);
++    expect(res.configured).toBe(false);
++    expect(res.maxChangesSizeBytes).toBe(150 * MB);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++  });
++});
++
++describe('rspExtensions rejection counters and log suffix', () => {
++  beforeEach(() => {
++    rspExtensions._resetForTests();
++  });
++
++  test('counts per reason and resets on drain; unknown reasons are ignored', () => {
++    rspExtensions.recordRejection('capacity');
++    rspExtensions.recordRejection('capacity');
++    rspExtensions.recordRejection('heap_pressure');
++    rspExtensions.recordRejection('ok');
++    rspExtensions.recordRejection('__proto__');
++    expect(rspExtensions.drainRejections()).toEqual({capacity: 2, heap_pressure: 1});
++    expect(rspExtensions.drainRejections()).toEqual({capacity: 0, heap_pressure: 0});
++  });
++
++  test('formats the divisor and the floor', () => {
++    expect(rspExtensions.formatPolicySuffix({budgetDivisor: 4, minDocumentBudgetBytes: 10 * MB})).toBe(
++      '; rsp policy: divisor = 4, minDocumentBudgetMB = 10'
++    );
++    expect(rspExtensions.formatPolicySuffix({budgetDivisor: 4, minDocumentBudgetBytes: Math.floor(5.75 * MB)})).toBe(
++      '; rsp policy: divisor = 4, minDocumentBudgetMB = 5.75'
++    );
++  });
++});
++
++describe('DocsCoServer community memory guard rejection log', () => {
++  const OFFICIAL_LOG =
++    'auth: forced view mode by community memory guard; reason = %s; docs = %d/%d; docBudgetMB = %s = max(maxChangesSize=%dMB/4, 20MB); heapMB = %d/%d%s';
++
++  beforeEach(() => {
++    rspExtensions._resetForTests();
++    jest.spyOn(runtimeProfile, 'isMemoryRuntime').mockReturnValue(true);
++    jest.spyOn(memoryGuard, 'getHeapStatsSafe').mockReturnValue({heap_size_limit: 256 * MB, used_heap_size: 100 * MB});
++  });
++
++  afterEach(() => {
++    jest.restoreAllMocks();
++  });
++
++  function newConn() {
++    return {docId: 'doc-1', user: {view: false}};
++  }
++
++  test('without a configuration the message text is the original one and the suffix is empty', () => {
++    const ctx = createCtx({});
++    const conn = newConn();
++    docsCoServer.applyCommunityMemoryAdmission(ctx, conn, false, {
++      policy: memoryGuard.resolvePolicy({}).policy,
++      maxChangesSizeBytes: 150 * MB,
++      configured: false,
++      retained: false
++    });
++    expect(conn.user.view).toBe(true);
++    expect(ctx.logger.warn).toHaveBeenCalledTimes(1);
++    const args = ctx.logger.warn.mock.calls[0];
++    // the original text up to the heapMB part is parsed by the log pull script and must not change
++    expect(args[0].slice(0, -2)).toBe(OFFICIAL_LOG.slice(0, -2));
++    expect(args.slice(1)).toEqual(['capacity', 0, 0, '37.50', 150, 100, 256, '']);
++  });
++
++  test('without settings at all (guard not resolved) the log is the original one as well', () => {
++    const ctx = createCtx({});
++    docsCoServer.applyCommunityMemoryAdmission(ctx, newConn(), false, null);
++    expect(ctx.logger.warn.mock.calls[0].slice(1)).toEqual(['capacity', 0, 0, '37.50', 150, 100, 256, '']);
++  });
++
++  test('with a configuration the actual divisor and floor are appended', () => {
++    const ctx = createCtx({});
++    const settings = {
++      policy: memoryGuard.resolvePolicy({minDocumentBudgetBytes: 10 * MB}).policy,
++      maxChangesSizeBytes: 40 * MB,
++      configured: true,
++      retained: false
++    };
++    docsCoServer.applyCommunityMemoryAdmission(ctx, newConn(), false, settings);
++    const args = ctx.logger.warn.mock.calls[0];
++    expect(args.slice(1)).toEqual(['capacity', 0, 0, '10.00', 40, 100, 256, '; rsp policy: divisor = 4, minDocumentBudgetMB = 10']);
++    expect(rspExtensions.drainRejections()).toEqual({capacity: 1, heap_pressure: 0});
++  });
++
++  test('an allowed admission logs nothing and counts nothing', () => {
++    memoryGuard.getHeapStatsSafe.mockReturnValue({heap_size_limit: 4144 * MB, used_heap_size: 100 * MB});
++    const ctx = createCtx({});
++    const conn = newConn();
++    docsCoServer.applyCommunityMemoryAdmission(ctx, conn, false, null);
++    expect(conn.user.view).toBe(false);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++    expect(rspExtensions.drainRejections()).toEqual({capacity: 0, heap_pressure: 0});
++  });
++
++  test('resolveMemoryGuardSettings returns null outside the memory runtime', async () => {
++    runtimeProfile.isMemoryRuntime.mockReturnValue(false);
++    expect(await docsCoServer.resolveMemoryGuardSettings(createCtx({}))).toBeNull();
++  });
++
++  test('resolveMemoryGuardSettings falls back to null when the extension throws', async () => {
++    jest.spyOn(runtimeConfigManager, 'getConfig').mockRejectedValue(new Error('boom'));
++    const ctx = createCtx({});
++    expect(await docsCoServer.resolveMemoryGuardSettings(ctx)).toBeNull();
++    expect(ctx.logger.error).toHaveBeenCalledTimes(1);
++  });
++});
+diff --git a/tests/unit/rspMemoryGuardPolicy.tests.js b/tests/unit/rspMemoryGuardPolicy.tests.js
+new file mode 100644
+index 0000000..5b8c30d
+--- /dev/null
++++ b/tests/unit/rspMemoryGuardPolicy.tests.js
+@@ -0,0 +1,188 @@
++/*
++ * Added by ReSource Pro, 2026-12: tests for memoryGuard.resolvePolicy and the optional policy parameter.
++ * Licensed under the GNU Affero General Public License v3 (SPDX-License-Identifier: AGPL-3.0-only), like the original Program.
++ */
++
++'use strict';
++
++const {describe, test, expect} = require('@jest/globals');
++const path = require('path');
++
++process.env.NODE_CONFIG_DIR = process.env.NODE_CONFIG_DIR || path.join(__dirname, '..', '..', 'Common', 'config');
++
++const memoryGuard = require('../../Common/sources/runtime/memoryGuard');
++
++const MB = 1024 * 1024;
++const GB = 1024 * MB;
++
++const OFFICIAL = {
++  budgetDivisor: 4,
++  minDocumentBudgetBytes: 20 * MB,
++  baseReserveBytes: 256 * MB,
++  heapCapacityRatio: 1.0,
++  heapPressureRatio: 0.9
++};
++
++describe('memoryGuard.resolvePolicy defaults', () => {
++  test('no input, null input and an empty object all give the official policy without invalid items', () => {
++    for (const raw of [undefined, null, {}, 'text', 5]) {
++      const {policy, invalid} = memoryGuard.resolvePolicy(raw);
++      expect(policy).toEqual(OFFICIAL);
++      expect(invalid).toEqual([]);
++    }
++  });
++
++  test('null and undefined fields are treated as missing, not invalid', () => {
++    const {policy, invalid} = memoryGuard.resolvePolicy({budgetDivisor: null, minDocumentBudgetBytes: undefined});
++    expect(policy).toEqual(OFFICIAL);
++    expect(invalid).toEqual([]);
++  });
++
++  test('valid values are taken over field by field', () => {
++    const raw = {budgetDivisor: 8, minDocumentBudgetBytes: 10 * MB, baseReserveBytes: 512 * MB, heapCapacityRatio: 0.8, heapPressureRatio: 0.95};
++    const {policy, invalid} = memoryGuard.resolvePolicy(raw);
++    expect(policy).toEqual(raw);
++    expect(invalid).toEqual([]);
++  });
++
++  test('unknown fields are ignored', () => {
++    const {policy} = memoryGuard.resolvePolicy({enabled: false, hardCap: 1});
++    expect(policy).toEqual(OFFICIAL);
++    expect(Object.keys(policy).sort()).toEqual(Object.keys(OFFICIAL).sort());
++  });
++});
++
++describe('memoryGuard.resolvePolicy boundaries', () => {
++  const cases = [
++    // [field, valid values, invalid values]
++    ['budgetDivisor', [1, 4, 1000000], [0.99, 0, -1, Infinity]],
++    ['minDocumentBudgetBytes', [1 * MB, 20 * MB, 1 * GB], [1 * MB - 1, 0, 1 * GB + 1]],
++    ['baseReserveBytes', [0, 256 * MB, 4 * GB], [-1, 4 * GB + 1]],
++    ['heapCapacityRatio', [0.01, 1], [0, -0.5, 1.01]],
++    ['heapPressureRatio', [0.01, 0.9, 1], [0, -0.5, 1.01]]
++  ];
++
++  for (const [field, validValues, invalidValues] of cases) {
++    test(`${field}: bounds accepted`, () => {
++      for (const value of validValues) {
++        const {policy, invalid} = memoryGuard.resolvePolicy({[field]: value});
++        expect(policy[field]).toBe(value);
++        expect(invalid).toEqual([]);
++      }
++    });
++
++    test(`${field}: out-of-range values fall back to the official value and are reported`, () => {
++      for (const value of invalidValues) {
++        const {policy, invalid} = memoryGuard.resolvePolicy({[field]: value});
++        expect(policy[field]).toBe(OFFICIAL[field]);
++        expect(invalid).toEqual([{name: field, value}]);
++      }
++    });
++
++    test(`${field}: non-numeric values fall back and are reported`, () => {
++      for (const value of [NaN, '10', true, {}, []]) {
++        const {policy, invalid} = memoryGuard.resolvePolicy({[field]: value});
++        expect(policy[field]).toBe(OFFICIAL[field]);
++        expect(invalid).toHaveLength(1);
++        expect(invalid[0].name).toBe(field);
++      }
++    });
++  }
++
++  test('an invalid field does not affect the valid ones', () => {
++    const {policy, invalid} = memoryGuard.resolvePolicy({budgetDivisor: 0, minDocumentBudgetBytes: 10 * MB, baseReserveBytes: 5 * GB});
++    expect(policy.budgetDivisor).toBe(4);
++    expect(policy.minDocumentBudgetBytes).toBe(10 * MB);
++    expect(policy.baseReserveBytes).toBe(256 * MB);
++    expect(invalid.map(i => i.name)).toEqual(['budgetDivisor', 'baseReserveBytes']);
++  });
++});
++
++describe('memoryGuard with a policy', () => {
++  test('P1v3 values: heap 3632MB, maxChangesSize 40MB, floor 10MB gives a limit of 337', () => {
++    const {policy} = memoryGuard.resolvePolicy({minDocumentBudgetBytes: 10 * MB});
++    const budget = memoryGuard.computeDocumentBudget(40 * MB, policy);
++    expect(budget).toBe(10 * MB);
++    expect(memoryGuard.computeEffectiveDocLimit(3632 * MB, budget, policy)).toBe(337);
++  });
++
++  test('P2v3 values: heap 11824MB, maxChangesSize 23MB, floor 5.75MB gives a limit of 2011', () => {
++    const {policy} = memoryGuard.resolvePolicy({minDocumentBudgetBytes: Math.floor(5.75 * MB)});
++    const budget = memoryGuard.computeDocumentBudget(23 * MB, policy);
++    expect(budget).toBe(Math.floor(5.75 * MB));
++    expect(memoryGuard.computeEffectiveDocLimit(11824 * MB, budget, policy)).toBe(2011);
++  });
++
++  test('without a policy the official values apply: 194 for the 20MB floor, 103 for 150MB', () => {
++    const heap = 4144 * MB;
++    expect(memoryGuard.computeEffectiveDocLimit(heap, memoryGuard.computeDocumentBudget(40 * MB))).toBe(194);
++    expect(memoryGuard.computeEffectiveDocLimit(heap, memoryGuard.computeDocumentBudget(150 * MB))).toBe(103);
++  });
++
++  test('an explicit official policy equals no policy', () => {
++    const {policy} = memoryGuard.resolvePolicy({});
++    for (const maxChanges of [0, 10 * MB, 40 * MB, 150 * MB, 1 * GB]) {
++      const b = memoryGuard.computeDocumentBudget(maxChanges);
++      expect(memoryGuard.computeDocumentBudget(maxChanges, policy)).toBe(b);
++      expect(memoryGuard.computeEffectiveDocLimit(4144 * MB, b, policy)).toBe(memoryGuard.computeEffectiveDocLimit(4144 * MB, b));
++    }
++  });
++
++  test('budgetDivisor changes the derived budget and the floor still applies', () => {
++    const {policy} = memoryGuard.resolvePolicy({budgetDivisor: 10});
++    expect(memoryGuard.computeDocumentBudget(400 * MB, policy)).toBe(40 * MB);
++    expect(memoryGuard.computeDocumentBudget(100 * MB, policy)).toBe(20 * MB);
++  });
++
++  test('baseReserve and heapCapacityRatio change the limit', () => {
++    const {policy} = memoryGuard.resolvePolicy({baseReserveBytes: 0, heapCapacityRatio: 0.5});
++    expect(memoryGuard.computeEffectiveDocLimit(2000 * MB, 20 * MB, policy)).toBe(50);
++  });
++
++  test('checkAdmission reads the policy field and reports the policy based budget and limit', () => {
++    const {policy} = memoryGuard.resolvePolicy({minDocumentBudgetBytes: 10 * MB});
++    const input = {
++      heapStats: {heap_size_limit: 3632 * MB, used_heap_size: 100 * MB},
++      maxChangesSizeBytes: 40 * MB,
++      isMemoryRuntime: true,
++      isView: false,
++      isLiveViewer: false,
++      openEditableDocs: 200,
++      isNewEditableDoc: true
++    };
++    const withPolicy = memoryGuard.checkAdmission({...input, policy});
++    expect(withPolicy).toEqual({allowed: true, reason: 'ok', documentBudgetBytes: 10 * MB, effectiveDocLimit: 337});
++    // the official parameters give a limit of 168 here, so the same input is refused without the policy
++    const official = memoryGuard.checkAdmission(input);
++    expect(official.allowed).toBe(false);
++    expect(official.reason).toBe('capacity');
++    expect(official.effectiveDocLimit).toBe(168);
++  });
++
++  test('checkAdmission uses heapPressureRatio from the policy', () => {
++    const {policy} = memoryGuard.resolvePolicy({heapPressureRatio: 0.5});
++    const input = {
++      heapStats: {heap_size_limit: 1 * GB, used_heap_size: 600 * MB},
++      maxChangesSizeBytes: 0,
++      isMemoryRuntime: true,
++      isView: false,
++      isLiveViewer: false,
++      openEditableDocs: 0,
++      isNewEditableDoc: true
++    };
++    expect(memoryGuard.checkAdmission(input).allowed).toBe(true);
++    const verdict = memoryGuard.checkAdmission({...input, policy});
++    expect(verdict.allowed).toBe(false);
++    expect(verdict.reason).toBe('heap_pressure');
++  });
++
++  test('the original internal constants are unchanged', () => {
++    expect(memoryGuard._internals).toEqual({
++      DIVISOR: 4,
++      MIN_DOCUMENT_BUDGET_BYTES: 20 * MB,
++      BASE_RESERVE_BYTES: 256 * MB,
++      HEAP_CAPACITY_RATIO: 1.0,
++      HEAP_PRESSURE_RATIO: 0.9
++    });
++  });
++});
+diff --git a/tests/unit/rspMemoryStats.tests.js b/tests/unit/rspMemoryStats.tests.js
+new file mode 100644
+index 0000000..03c2c46
+--- /dev/null
++++ b/tests/unit/rspMemoryStats.tests.js
+@@ -0,0 +1,342 @@
++/*
++ * Added by ReSource Pro, 2026-12: tests for the change store statistics, the in-process queue counters and rspMemoryStats.js.
++ * Licensed under the GNU Affero General Public License v3 (SPDX-License-Identifier: AGPL-3.0-only), like the original Program.
++ */
++
++'use strict';
++
++const {describe, beforeEach, afterEach, test, expect, jest} = require('@jest/globals');
++const path = require('path');
++const {constants: perfConstants} = require('perf_hooks');
++
++process.env.NODE_CONFIG_DIR = process.env.NODE_CONFIG_DIR || path.join(__dirname, '..', '..', 'Common', 'config');
++
++const utils = require('../../Common/sources/utils');
++const runtimeConfigManager = require('../../Common/sources/runtimeConfigManager');
++const InprocTaskQueue = require('../../Common/sources/taskqueueMemory');
++const memoryConnector = require('../../DocService/sources/databaseConnectors/memoryConnector');
++const rspExtensions = require('../../DocService/sources/rspExtensions');
++const rspMemoryStats = require('../../DocService/sources/rspMemoryStats');
++
++const MB = 1024 * 1024;
++const user = {id: 'u1', idOriginal: 'u1', username: 'Alice'};
++
++describe('memoryConnector.getChangeStoreStats', () => {
++  beforeEach(() => {
++    memoryConnector._resetForTests();
++  });
++
++  test('empty store gives an empty list', () => {
++    expect(memoryConnector.getChangeStoreStats()).toEqual([]);
++  });
++
++  test('returns the count and the summed change string length per document without touching the store', async () => {
++    const t = new Date();
++    await memoryConnector.insertChangesPromise(
++      {tenant: 'tn'},
++      [
++        {change: 'aaaa', time: t},
++        {change: 'bb', time: t}
++      ],
++      'doc-a',
++      0,
++      user
++    );
++    await memoryConnector.insertChangesPromise({tenant: 'tn'}, [{change: 'c', time: t}], 'doc-b', 0, user);
++    await memoryConnector.insertChangesPromise({tenant: 'other'}, [{change: 'dd', time: t}], 'doc-a', 0, user);
++
++    const before = await memoryConnector.getChangesPromise({tenant: 'tn'}, 'doc-a');
++    const stats = memoryConnector.getChangeStoreStats();
++    const sorted = [...stats].sort((a, b) => (a.tenant + a.docId).localeCompare(b.tenant + b.docId));
++    expect(sorted).toEqual([
++      {tenant: 'other', docId: 'doc-a', count: 1, chars: 2},
++      {tenant: 'tn', docId: 'doc-a', count: 2, chars: 6},
++      {tenant: 'tn', docId: 'doc-b', count: 1, chars: 1}
++    ]);
++    const after = await memoryConnector.getChangesPromise({tenant: 'tn'}, 'doc-a');
++    expect(after).toEqual(before);
++  });
++
++  test('documents whose changes were deleted are not listed; non-string data counts as zero', async () => {
++    const t = new Date();
++    await memoryConnector.insertChangesPromise({tenant: 'tn'}, [{change: 'abc', time: t}], 'doc-a', 0, user);
++    await memoryConnector.insertChangesPromise({tenant: 'tn'}, [{change: null, time: t}], 'doc-b', 0, user);
++    await memoryConnector.deleteChangesPromise({tenant: 'tn'}, 'doc-a', null);
++    expect(memoryConnector.getChangeStoreStats()).toEqual([{tenant: 'tn', docId: 'doc-b', count: 1, chars: 0}]);
++  });
++});
++
++describe('taskqueueMemory.getQueueStats', () => {
++  afterEach(() => {
++    InprocTaskQueue._resetBackendForTests();
++  });
++
++  test('counts added, started and completed tasks and tracks the longest wait and execution', async () => {
++    InprocTaskQueue._resetBackendForTests();
++    InprocTaskQueue.getQueueStats(true);
++    const queue = new InprocTaskQueue();
++    await queue.initPromise(true, true, true, false, false, false);
++    const acks = [];
++    queue.on('task', (content, ack) => acks.push(ack));
++
++    await queue.addTask({a: 1}, 0);
++    await queue.addTask({a: 2}, 0);
++    await new Promise(resolve => setTimeout(resolve, 30));
++
++    let snap = InprocTaskQueue.getQueueStats(false);
++    expect(snap.added).toBe(2);
++    expect(snap.started).toBe(1);
++    expect(snap.queued).toBe(1);
++    expect(snap.inFlight).toBe(1);
++    expect(snap.completed).toBe(0);
++    // the second task has been waiting since it was added
++    expect(snap.maxWaitMs).toBeGreaterThanOrEqual(0);
++
++    acks[0]();
++    await new Promise(resolve => setTimeout(resolve, 30));
++    snap = InprocTaskQueue.getQueueStats(false);
++    expect(snap.completed).toBe(1);
++    expect(snap.started).toBe(2);
++    expect(snap.queued).toBe(0);
++
++    acks[1]();
++    snap = InprocTaskQueue.getQueueStats(true);
++    expect(snap.completed).toBe(2);
++    expect(InprocTaskQueue.getQueueStats(false)).toMatchObject({added: 0, started: 0, completed: 0, maxWaitMs: 0, maxExecMs: 0});
++    await queue.close();
++  });
++
++  test('a task that is still waiting contributes its age to maxWaitMs', async () => {
++    InprocTaskQueue._resetBackendForTests();
++    const queue = new InprocTaskQueue();
++    // no receiver is registered, so the task stays queued
++    await queue.addTask({a: 1}, 0);
++    await new Promise(resolve => setTimeout(resolve, 25));
++    const snap = InprocTaskQueue.getQueueStats(false);
++    expect(snap.queued).toBe(1);
++    expect(snap.maxWaitMs).toBeGreaterThanOrEqual(20);
++  });
++});
++
++describe('rspMemoryStats pure helpers', () => {
++  test('percentile uses the nearest rank', () => {
++    expect(rspMemoryStats.percentile([], 50)).toBe(0);
++    expect(rspMemoryStats.percentile([5], 99)).toBe(5);
++    const v = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
++    expect(rspMemoryStats.percentile(v, 50)).toBe(5);
++    expect(rspMemoryStats.percentile(v, 90)).toBe(9);
++    expect(rspMemoryStats.percentile(v, 99)).toBe(10);
++  });
++
++  test('summarizeChanges: totals, percentiles, top documents and documents without an editor', () => {
++    const docs = [
++      {docId: 'a', count: 1, chars: 100},
++      {docId: 'b', count: 2, chars: 300},
++      {docId: 'c', count: 3, chars: 200},
++      {docId: 'd', count: 4, chars: 400}
++    ];
++    const res = rspMemoryStats.summarizeChanges(docs, 2, new Set(['a', 'c']));
++    expect(res.docs).toBe(4);
++    expect(res.count).toBe(10);
++    expect(res.chars).toBe(1000);
++    expect(res.docChars).toEqual({p50: 200, p90: 400, p99: 400, max: 400});
++    expect(res.top).toEqual([
++      {key: 'd', count: 4, chars: 400},
++      {key: 'b', count: 2, chars: 300}
++    ]);
++    expect(res.noEditorDocs).toBe(2);
++    expect(res.noEditorChars).toBe(700);
++    // only document keys are reported
++    expect(JSON.stringify(res)).not.toMatch(/user/i);
++  });
++
++  test('summarizeChanges with nothing and with topDocs 0', () => {
++    expect(rspMemoryStats.summarizeChanges([], 3, new Set())).toEqual({
++      docs: 0,
++      count: 0,
++      chars: 0,
++      docChars: {p50: 0, p90: 0, p99: 0, max: 0},
++      top: [],
++      noEditorDocs: 0,
++      noEditorChars: 0
++    });
++    expect(rspMemoryStats.summarizeChanges([{docId: 'a', count: 1, chars: 5}], 0, new Set()).top).toEqual([]);
++  });
++
++  test('summarizeConnections uses the memory guard rule for editing connections', () => {
++    const conns = [
++      {docId: 'a', user: {view: false}},
++      {docId: 'a', user: {view: false}},
++      {docId: 'b', user: {view: true}},
++      {docId: 'c', user: {view: false}, isCloseCoAuthoring: true},
++      {docId: 'd'},
++      null
++    ];
++    const res = rspMemoryStats.summarizeConnections(conns);
++    expect(res.editing).toBe(2);
++    expect(res.viewing).toBe(2);
++    expect([...res.editableDocIds]).toEqual(['a']);
++    expect(rspMemoryStats.summarizeConnections(undefined)).toMatchObject({editing: 0, viewing: 0});
++  });
++
++  test('readHeapSettingFromEnv returns null for missing variables', () => {
++    expect(rspMemoryStats.readHeapSettingFromEnv({})).toEqual({settingMB: null, source: null, runtimeValue: null, machineMemMB: null});
++    expect(
++      rspMemoryStats.readHeapSettingFromEnv({
++        RSP_HEAP_SETTING_MB: '3584',
++        RSP_HEAP_SOURCE: 'runtime',
++        RSP_HEAP_RUNTIME_VALUE: '3584',
++        RSP_MACHINE_MEM_MB: '8192'
++      })
++    ).toEqual({settingMB: 3584, source: 'runtime', runtimeValue: 3584, machineMemMB: 8192});
++    expect(rspMemoryStats.readHeapSettingFromEnv({RSP_HEAP_SETTING_MB: 'x', RSP_HEAP_SOURCE: 'clamped', RSP_HEAP_RUNTIME_VALUE: 'abc'})).toEqual({
++      settingMB: null,
++      source: 'clamped',
++      runtimeValue: 'abc',
++      machineMemMB: null
++    });
++  });
++
++  test('normalizeStatsConfig: defaults, pause, clamps', () => {
++    expect(rspMemoryStats.normalizeStatsConfig(300, 3)).toEqual({intervalSeconds: 300, topDocs: 3});
++    expect(rspMemoryStats.normalizeStatsConfig(0, 3).intervalSeconds).toBe(0);
++    expect(rspMemoryStats.normalizeStatsConfig(-5, 3).intervalSeconds).toBe(300);
++    expect(rspMemoryStats.normalizeStatsConfig('abc', 3).intervalSeconds).toBe(300);
++    expect(rspMemoryStats.normalizeStatsConfig(1, 3).intervalSeconds).toBe(10);
++    expect(rspMemoryStats.normalizeStatsConfig(60, 99).topDocs).toBe(10);
++    expect(rspMemoryStats.normalizeStatsConfig(60, -2).topDocs).toBe(0);
++    expect(rspMemoryStats.normalizeStatsConfig(60, 'x').topDocs).toBe(3);
++    expect(rspMemoryStats.normalizeStatsConfig(60, 2.9).topDocs).toBe(2);
++  });
++
++  test('GcTracker splits major, minor and other collections and resets on drain', () => {
++    const gc = new rspMemoryStats.GcTracker();
++    gc.record(perfConstants.NODE_PERFORMANCE_GC_MAJOR, 40.4, 500 * MB, 1000);
++    gc.record(perfConstants.NODE_PERFORMANCE_GC_MAJOR, 10, 450 * MB, 2000);
++    gc.record(perfConstants.NODE_PERFORMANCE_GC_MINOR, 2);
++    gc.record(perfConstants.NODE_PERFORMANCE_GC_MINOR, 3);
++    gc.record(perfConstants.NODE_PERFORMANCE_GC_INCREMENTAL, 1);
++    expect(gc.heapUsedAfterMajorGc).toBe(450 * MB);
++    expect(gc.heapAfterMajorGcAtMs).toBe(2000);
++    expect(gc.drain()).toEqual({
++      major: {count: 2, totalMs: 50, maxMs: 40},
++      minor: {count: 2, totalMs: 5, maxMs: 3},
++      other: {count: 1, totalMs: 1, maxMs: 1}
++    });
++    expect(gc.drain().major).toEqual({count: 0, totalMs: 0, maxMs: 0});
++    // the last heap value after a major collection survives the period reset
++    expect(gc.heapUsedAfterMajorGc).toBe(450 * MB);
++  });
++
++  test('fitJson keeps the line under the log limit by dropping the top document list', () => {
++    const top = Array.from({length: 10}, (_v, i) => ({key: `k${i}_${'x'.repeat(2000)}`, count: 1, chars: 1}));
++    const obj = {a: 1, changes: {top}};
++    const text = rspMemoryStats.fitJson(obj);
++    expect(text.length + 'rsp memory stats'.length + 2).toBeLessThanOrEqual(10000);
++    expect(JSON.parse(text).changes.top.length).toBeLessThan(10);
++    const small = {a: 1, changes: {top: [{key: 'k', count: 1, chars: 1}]}};
++    expect(JSON.parse(rspMemoryStats.fitJson(small)).changes.top).toHaveLength(1);
++  });
++});
++
++describe('rspMemoryStats.collectStats and run', () => {
++  function createCtx(cfg) {
++    return {
++      getCfg(key, fallback) {
++        return utils.getImpl(cfg, key) ?? fallback;
++      },
++      logger: {trace: jest.fn(), debug: jest.fn(), info: jest.fn(), warn: jest.fn(), error: jest.fn()}
++    };
++  }
++
++  beforeEach(() => {
++    rspExtensions._resetForTests();
++    memoryConnector._resetForTests();
++    InprocTaskQueue._resetBackendForTests();
++    jest.spyOn(runtimeConfigManager, 'getConfig').mockResolvedValue({});
++  });
++
++  afterEach(() => {
++    rspMemoryStats.stop();
++    jest.restoreAllMocks();
++  });
++
++  test('collects every field group in one object that serializes under the limit', async () => {
++    const t = new Date();
++    await memoryConnector.insertChangesPromise({tenant: 'tn'}, [{change: 'abcd', time: t}], 'doc-a', 0, user);
++    await memoryConnector.insertChangesPromise({tenant: 'tn'}, [{change: 'x', time: t}], 'doc-b', 0, user);
++    rspExtensions.recordRejection('capacity');
++
++    const runtimeCfg = {services: {CoAuthoring: {editor: {maxChangesSize: '40MB'}}}, rspExtensions: {memoryGuard: {minDocumentBudget: '10MB'}}};
++    runtimeConfigManager.getConfig.mockResolvedValue(runtimeCfg);
++    const ctx = createCtx(runtimeCfg);
++    const stats = await rspMemoryStats.collectStats(ctx, 3);
++
++    expect(Object.keys(stats).sort()).toEqual(
++      [
++        'v',
++        'periodSeconds',
++        'startTime',
++        'uptimeSeconds',
++        'heap',
++        'connections',
++        'guard',
++        'rejections',
++        'changes',
++        'gc',
++        'eventLoop',
++        'conversion',
++        'elapsedMs'
++      ].sort()
++    );
++    expect(stats.heap.limitMB).toBeGreaterThan(0);
++    expect(Object.keys(stats.heap.setting).sort()).toEqual(['machineMemMB', 'runtimeValue', 'settingMB', 'source']);
++    expect(stats.guard).toMatchObject({
++      budgetMB: 10,
++      configured: true,
++      retained: false,
++      maxChangesSizeMB: 40,
++      divisor: 4,
++      minBudgetMB: 10,
++      baseReserveMB: 256
++    });
++    expect(stats.guard.docLimit).toBeGreaterThan(0);
++    expect(stats.rejections).toEqual({capacity: 1, heap_pressure: 0});
++    expect(stats.changes).toMatchObject({docs: 2, count: 2, chars: 5, noEditorDocs: 2, noEditorChars: 5});
++    expect(stats.changes.top[0]).toEqual({key: 'doc-a', count: 1, chars: 4});
++    expect(stats.connections.editableDocs).toBe(0);
++    expect(stats.conversion).toMatchObject({tasks: 0, queued: 0});
++    expect(stats.gc).toHaveProperty('major');
++    expect(stats.eventLoop.p99Ms).toBeGreaterThanOrEqual(0);
++    expect(stats.elapsedMs).toBeGreaterThanOrEqual(0);
++    expect(JSON.stringify(stats).length).toBeLessThan(10000);
++    // the counters belong to one period: the rejections were drained
++    expect(rspExtensions.drainRejections()).toEqual({capacity: 0, heap_pressure: 0});
++  });
++
++  test('runOnce reads the config through a fresh context and logs one warn line with the fixed prefix', async () => {
++    const initTenantCache = jest.fn().mockResolvedValue();
++    const cfg = {rspExtensions: {memoryStats: {intervalSeconds: 120, topDocs: 1}}};
++    const ctx = createCtx(cfg);
++    ctx.initTenantCache = initTenantCache;
++
++    const delay = await rspMemoryStats._runOnce(() => ctx);
++    expect(initTenantCache).toHaveBeenCalledTimes(1);
++    expect(delay).toBe(120000);
++    expect(ctx.logger.warn).toHaveBeenCalledTimes(1);
++    const [format, prefix, json] = ctx.logger.warn.mock.calls[0];
++    expect(format).toBe('%s: %s');
++    expect(prefix).toBe('rsp memory stats');
++    expect(JSON.parse(json).v).toBe(1);
++  });
++
++  test('runOnce with interval 0 pauses output and asks to be called again in 60 seconds', async () => {
++    const ctx = createCtx({rspExtensions: {memoryStats: {intervalSeconds: 0}}});
++    ctx.initTenantCache = jest.fn().mockResolvedValue();
++
++    // observers are created lazily by the first collection; a paused run needs them too
++    await rspMemoryStats.collectStats(createCtx({}), 0);
++    expect(await rspMemoryStats._runOnce(() => ctx)).toBe(60000);
++    expect(ctx.logger.warn).not.toHaveBeenCalled();
++  });
++});
